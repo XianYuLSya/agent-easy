@@ -26,6 +26,9 @@ const canonicalPaths = new Map();
 const slash = (path) => path.replaceAll('\\', '/');
 const pathKey = (path) => slash(path).toLowerCase();
 const fileKey = process.platform === 'win32' ? pathKey : slash;
+const skillMounts = new Set([home, process.env.USERPROFILE, process.env.HOME].filter(Boolean)
+  .flatMap((dir) => ['.agents', '.claude'].map((host) => resolve(dir, host, 'skills'))));
+const skillMountKeys = new Set([...skillMounts].map(fileKey));
 const isAgyPluginCwd = agyPluginPath.test(slash(hostCwd));
 const isAgyContext = isAgyPluginCwd || agyPluginPath.test(slash(process.argv[1] ?? ''));
 const eventFlag = process.argv.indexOf('--event');
@@ -140,7 +143,8 @@ function findSkillRoot(path) {
   if (!docExtensions.has(extname(path).toLowerCase())) return undefined;
   for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir)) {
     if (pathKey(dir) === pathKey(home)) break;
-    if (existsSync(join(dir, 'SKILL.md'))) return dir;
+    if (statSync(join(dir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() ||
+      (skillMountKeys.has(fileKey(dirname(dir))) && statSync(dir, { throwIfNoEntry: false })?.isDirectory())) return dir;
   }
 }
 
@@ -168,15 +172,38 @@ function controlledTarget(path) {
   if (identities.length) return { path, physical, identities };
 }
 
+function getGitCommonDir(repoRoot) {
+  const git = join(repoRoot, '.git');
+  const marker = statSync(git, { throwIfNoEntry: false });
+  if (marker?.isDirectory()) return realpathSync.native(git);
+  if (!marker?.isFile()) return;
+  const pointer = /^gitdir:[ \t]*(.+)/i.exec(readText(git));
+  if (!pointer) return;
+  const gitDir = resolve(repoRoot, pointer[1].trim());
+  const commonDir = resolve(gitDir, readText(join(gitDir, 'commondir')).trim());
+  if (statSync(commonDir, { throwIfNoEntry: false })?.isDirectory()) return realpathSync.native(commonDir);
+}
+
+function findRepoRoot(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    if (dirname(dir) === dir) return;
+  }
+}
+
+function workspaceRelative(root, path) {
+  const rel = relative(root, path);
+  if (!isAbsolute(rel) && !/^\.\.(?:\/|$)/.test(slash(rel))) return rel;
+}
+
 function* workspaceRoots(start) {
   for (let dir = start; ; dir = dirname(dir)) {
     if (existsSync(join(dir, '.work', 'changes'))) yield dir;
-    const git = join(dir, '.git');
-    if (statSync(git, { throwIfNoEntry: false })?.isFile()) {
-      const pointer = /^gitdir:\s*(.+)/im.exec(readText(git));
-      if (pointer) {
-        const main = /^(.*)\/\.git\/worktrees\/[^/]+\/?$/i.exec(slash(resolve(dir, pointer[1].trim())));
-        if (main && existsSync(join(main[1], '.work', 'changes'))) yield main[1];
+    if (statSync(join(dir, '.git'), { throwIfNoEntry: false })?.isFile()) {
+      const commonDir = getGitCommonDir(dir);
+      if (commonDir && fileKey(basename(commonDir)) === '.git') {
+        const main = dirname(commonDir);
+        if (existsSync(join(main, '.work', 'changes'))) yield main;
       }
     }
     if (dirname(dir) === dir) return;
@@ -222,9 +249,11 @@ function parseSheet(raw) {
 }
 
 function namesSkill(text, value) {
-  const word = /[a-z0-9_./-]/;
+  const boundary = /[^\p{L}\p{N}_-]|\p{Script=Han}/u;
   for (let index = text.indexOf(value); index !== -1; index = text.indexOf(value, index + value.length)) {
-    if (!word.test(text[index - 1] ?? '') && !word.test(text[index + value.length] ?? '')) return true;
+    const before = text[index - 1];
+    const after = text[index + value.length];
+    if ((!before || boundary.test(before)) && (!after || boundary.test(after))) return true;
   }
   return false;
 }
@@ -237,49 +266,109 @@ function pointsTo(path, physical) {
   }
 }
 
-function uniqueSkillPath(root, rel, physical) {
-  const workspace = canonical(root);
-  const fromWorkspace = relative(workspace, physical);
-  if (isAbsolute(fromWorkspace) || /^\.\.(?:\/|$)/.test(slash(fromWorkspace))) return false;
-  const pending = [workspace];
-  try {
-    while (pending.length) {
-      const dir = pending.pop();
-      const candidate = join(dir, rel);
-      if (existsSync(join(dir, 'SKILL.md')) && existsSync(candidate) && !pointsTo(candidate, physical)) return false;
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (['.git', '.work', 'clean', 'node_modules'].includes(entry.name)) continue;
-        const child = join(dir, entry.name);
-        if (entry.isDirectory()) pending.push(child);
-        if (entry.isSymbolicLink() && existsSync(join(child, 'SKILL.md'))) {
-          const linked = join(child, rel);
-          if (existsSync(linked) && !pointsTo(linked, physical)) return false;
-        }
-      }
+function* workspaceSkills(root) {
+  const pending = [root];
+  while (pending.length) {
+    const dir = pending.pop();
+    if (statSync(join(dir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()) yield dir;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (['.git', '.work', 'clean', 'node_modules'].includes(entry.name)) continue;
+      const child = join(dir, entry.name);
+      if (entry.isDirectory()) pending.push(child);
+      if (entry.isSymbolicLink() && statSync(join(child, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()) yield child;
     }
-  } catch {
-    return false;
   }
-  return true;
+}
+
+function skillNames(root) {
+  const manifest = join(root, 'SKILL.md');
+  const text = statSync(manifest, { throwIfNoEntry: false })?.isFile() ? readText(manifest) : '';
+  const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  const name = /^name:[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#\r\n]*))/m.exec(frontmatter?.[1] ?? '');
+  return [basename(root), name?.[1] ?? name?.[2] ?? name?.[3]].map((value) => value?.trim()).filter(Boolean);
+}
+
+function collectSkills(workspace, targetRepo, targetSkills, sheetText) {
+  const allKnownSkills = new Map();
+  function add(root) {
+    const key = fileKey(canonical(root));
+    if (!allKnownSkills.has(key)) allKnownSkills.set(key, new Set());
+    for (const name of skillNames(root)) allKnownSkills.get(key).add(pathKey(name));
+    return key;
+  }
+
+  const localSkills = new Map();
+  for (const root of workspaceSkills(workspace)) localSkills.set(add(root), root);
+  if (targetRepo && fileKey(targetRepo) !== fileKey(workspace)) {
+    for (const root of workspaceSkills(targetRepo)) add(root);
+  }
+  for (const { skillRoot } of targetSkills) add(skillRoot);
+  for (const mount of skillMounts) {
+    if (!statSync(mount, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const entry of readdirSync(mount, { withFileTypes: true })) {
+      const root = join(mount, entry.name);
+      if (entry.isDirectory() || (entry.isSymbolicLink() && statSync(root, { throwIfNoEntry: false })?.isDirectory())) add(root);
+    }
+  }
+
+  const mentionedSkills = new Set();
+  for (const [key, names] of allKnownSkills) {
+    if ([...names].some((name) => namesSkill(sheetText, name))) mentionedSkills.add(key);
+  }
+  return { allKnownSkills, localSkills, mentionedSkills };
 }
 
 function matchesTarget(sheet, root, target) {
-  const inSkill = target.identities.some((identity) => identity.skillRoot);
+  const targetSkills = target.identities.filter((identity) => identity.skillRoot);
+  const workspace = canonical(root);
+  const targetRepo = findRepoRoot(dirname(target.physical));
+  const commonDir = targetRepo && getGitCommonDir(targetRepo);
+  const sheetCommonDir = commonDir && getGitCommonDir(workspace);
+  const sameRepo = sheetCommonDir && fileKey(commonDir) === fileKey(sheetCommonDir);
+  const targetRepoRel = sameRepo ? workspaceRelative(targetRepo, target.physical) : undefined;
+  let skills;
   for (const entry of sheet.entries) {
     const candidate = entry.startsWith('~/') ? resolve(home, entry.slice(2)) : resolve(root, entry);
     if (pointsTo(candidate, target.physical)) return true;
+    if (targetRepoRel !== undefined && !isAbsolute(entry) && !entry.startsWith('~/')) {
+      const sheetRel = workspaceRelative(workspace, canonical(candidate));
+      if (sheetRel !== undefined && fileKey(sheetRel) === fileKey(targetRepoRel)) return true;
+    }
     if (isAbsolute(entry) || /^(?:~|\.|\.\.)\//.test(entry)) continue;
     const entryKey = fileKey(entry);
-    for (const { rel, skillRoot, prompt } of target.identities) {
-      if (prompt && !inSkill && entryKey === fileKey(rel)) return true;
-      if (!skillRoot) continue;
-      const name = basename(skillRoot);
-      if (entryKey.startsWith(fileKey(name) + '/') &&
-        pointsTo(resolve(dirname(skillRoot), entry), target.physical)) return true;
-      if (entryKey !== fileKey(rel) || existsSync(candidate)) continue;
+    if (!targetSkills.length && target.identities.some(({ prompt, rel }) => prompt && entryKey === fileKey(rel))) return true;
+
+    const [first, ...tail] = entry.split('/');
+    const suffix = fileKey(tail.join('/'));
+    for (const { rel, skillRoot } of targetSkills) {
+      const relKey = fileKey(rel);
+      if (entryKey !== relKey && suffix !== relKey) continue;
+      try {
+        skills ??= collectSkills(workspace, targetRepo, targetSkills, sheet.text);
+      } catch {
+        // An incomplete skill inventory cannot authorize a shorthand path.
+        continue;
+      }
+      const key = fileKey(canonical(skillRoot));
+      const firstName = pathKey(first);
+      if ([...skills.allKnownSkills.values()].some((names) => names.has(firstName))) {
+        if (suffix === relKey && skills.allKnownSkills.get(key).has(firstName)) return true;
+        continue;
+      }
+      if (entryKey !== relKey || existsSync(candidate)) continue;
       const candidateSkill = findSkillRoot(candidate);
       if (candidateSkill && existsSync(join(candidateSkill, 'SKILL.md'))) continue;
-      if (namesSkill(sheet.text, pathKey(name)) || uniqueSkillPath(root, rel, target.physical)) return true;
+      if (skills.mentionedSkills.size) {
+        if (skills.mentionedSkills.has(key)) return true;
+        continue;
+      }
+
+      const skill = canonical(skillRoot);
+      const localRel = sameRepo ? workspaceRelative(targetRepo, skill) : workspaceRelative(workspace, skill);
+      if (localRel === undefined) continue;
+      const localKey = fileKey(canonical(resolve(workspace, localRel)));
+      const matching = [...skills.localSkills].filter(([, dir]) => existsSync(join(dir, rel)));
+      if (matching.length === 1 && matching[0][0] === localKey) return true;
     }
   }
   return false;
