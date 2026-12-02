@@ -288,17 +288,24 @@ function skillNames(root) {
   return [basename(root), name?.[1] ?? name?.[2] ?? name?.[3]].map((value) => value?.trim()).filter(Boolean);
 }
 
+function canonicalSkillKey(skillRoot) {
+  const physical = canonical(skillRoot);
+  const repoRoot = findRepoRoot(physical);
+  const commonDir = repoRoot && getGitCommonDir(repoRoot);
+  return commonDir ? `${fileKey(commonDir)}:${fileKey(relative(repoRoot, physical))}` : pathKey(physical);
+}
+
 function collectSkills(workspace, targetRepo, targetSkills, sheetText) {
-  const allKnownSkills = new Map();
+  const skillsByName = new Map();
   function add(root) {
-    const key = fileKey(canonical(root));
-    if (!allKnownSkills.has(key)) allKnownSkills.set(key, new Set());
-    for (const name of skillNames(root)) allKnownSkills.get(key).add(pathKey(name));
-    return key;
+    const key = canonicalSkillKey(root);
+    for (const name of skillNames(root).map(pathKey)) {
+      if (!skillsByName.has(name)) skillsByName.set(name, new Set());
+      skillsByName.get(name).add(key);
+    }
   }
 
-  const localSkills = new Map();
-  for (const root of workspaceSkills(workspace)) localSkills.set(add(root), root);
+  for (const root of workspaceSkills(workspace)) add(root);
   if (targetRepo && fileKey(targetRepo) !== fileKey(workspace)) {
     for (const root of workspaceSkills(targetRepo)) add(root);
   }
@@ -312,10 +319,10 @@ function collectSkills(workspace, targetRepo, targetSkills, sheetText) {
   }
 
   const mentionedSkills = new Set();
-  for (const [key, names] of allKnownSkills) {
-    if ([...names].some((name) => namesSkill(sheetText, name))) mentionedSkills.add(key);
+  for (const [name, keys] of skillsByName) {
+    if (keys.size === 1 && namesSkill(sheetText, name)) mentionedSkills.add(keys.values().next().value);
   }
-  return { allKnownSkills, localSkills, mentionedSkills };
+  return { skillsByName, mentionedSkills };
 }
 
 function matchesTarget(sheet, root, target) {
@@ -349,26 +356,16 @@ function matchesTarget(sheet, root, target) {
         // An incomplete skill inventory cannot authorize a shorthand path.
         continue;
       }
-      const key = fileKey(canonical(skillRoot));
-      const firstName = pathKey(first);
-      if ([...skills.allKnownSkills.values()].some((names) => names.has(firstName))) {
-        if (suffix === relKey && skills.allKnownSkills.get(key).has(firstName)) return true;
+      const key = canonicalSkillKey(skillRoot);
+      const prefixedSkills = skills.skillsByName.get(pathKey(first));
+      if (prefixedSkills) {
+        if (suffix === relKey && prefixedSkills.size === 1 && prefixedSkills.has(key)) return true;
         continue;
       }
       if (entryKey !== relKey || existsSync(candidate)) continue;
       const candidateSkill = findSkillRoot(candidate);
       if (candidateSkill && existsSync(join(candidateSkill, 'SKILL.md'))) continue;
-      if (skills.mentionedSkills.size) {
-        if (skills.mentionedSkills.has(key)) return true;
-        continue;
-      }
-
-      const skill = canonical(skillRoot);
-      const localRel = sameRepo ? workspaceRelative(targetRepo, skill) : workspaceRelative(workspace, skill);
-      if (localRel === undefined) continue;
-      const localKey = fileKey(canonical(resolve(workspace, localRel)));
-      const matching = [...skills.localSkills].filter(([, dir]) => existsSync(join(dir, rel)));
-      if (matching.length === 1 && matching[0][0] === localKey) return true;
+      if (skills.mentionedSkills.has(key)) return true;
     }
   }
   return false;
