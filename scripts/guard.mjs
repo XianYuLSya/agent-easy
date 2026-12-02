@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
   realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync,
@@ -6,8 +7,14 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 
 const home = homedir();
+const hostCwd = process.cwd();
+const agyPluginPath = /\/\.gemini\/config\/plugins\/agent-easy-guard(?:\/|$)/i;
 const fallbackWorkspace = 'D:/Work/xiayuls_workflow';
 const cacheFile = join(home, '.agents', '.cache', 'agent-easy-turns.json');
+const maxInputBytes = 32 * 1024 * 1024;
+const inputTimeoutMs = 3000;
+const lockWaitMs = 500;
+const staleLockMs = 5000;
 const promptNames = new Set(['gemini.md', 'claude.md', 'agents.md']);
 const codeExtensions = new Set('.ps1,.sh,.bash,.cmd,.bat,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.go,.rs,.java,.c,.cpp,.h,.cs,.exe,.dll,.wasm,.png,.jpg,.svg,.lock'.split(','));
 const configNames = new Set('settings.json,hooks.json,plugins.json,skills.json,package.json,tsconfig.json,workflow.json'.split(','));
@@ -19,6 +26,12 @@ const canonicalPaths = new Map();
 
 const slash = (path) => path.replaceAll('\\', '/');
 const pathKey = (path) => slash(path).toLowerCase();
+const isAgyContext = [hostCwd, process.argv[1]].some((path) =>
+  typeof path === 'string' && agyPluginPath.test(slash(path)));
+const eventFlag = process.argv.indexOf('--event');
+const cliEvent = eventFlag === -1 ? undefined : process.argv[eventFlag + 1];
+const isPreTool = (event) => event === 'pre-tool' || event === 'PreToolUse';
+const allow = (isAgy) => isAgy ? { decision: 'allow' } : {};
 
 function readText(path) {
   try {
@@ -113,7 +126,7 @@ function changeSheets(target, cwd, lastWorkspace) {
   for (const start of new Set([dirname(target.path), dirname(target.physical), cwd, canonical(cwd)])) {
     for (const root of workspaceRoots(start)) roots.set(pathKey(canonical(root)), root);
   }
-  if (lastWorkspace) roots.set(pathKey(lastWorkspace), lastWorkspace);
+  if (typeof lastWorkspace === 'string' && lastWorkspace) roots.set(pathKey(lastWorkspace), lastWorkspace);
   if (process.platform === 'win32') roots.set(pathKey(fallbackWorkspace), fallbackWorkspace);
   const sheets = [];
   for (const root of roots.values()) {
@@ -177,7 +190,7 @@ function writeTargets(payload, cwd) {
     case 'apply_patch': {
       const patch = typeof input === 'string' ? input : input?.command ?? input?.patch;
       paths = typeof patch === 'string'
-        ? [...patch.matchAll(/^\*\*\* (?:Update|Add) File:[ \t]*(.+)$/gm)].map((match) => match[1].trim())
+        ? [...patch.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to):[ \t]*(.+)$/gm)].map((match) => match[1].trim())
         : [];
       break;
     }
@@ -188,7 +201,7 @@ function writeTargets(payload, cwd) {
 }
 
 function latestAgyUserInput(transcriptPath) {
-  if (!transcriptPath) return undefined;
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return undefined;
   let fd;
   try {
     fd = openSync(transcriptPath, 'r');
@@ -216,6 +229,51 @@ function latestAgyUserInput(transcriptPath) {
   }
 }
 
+function staleLock(path) {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  return stat && Date.now() - stat.mtimeMs > staleLockMs ? stat : undefined;
+}
+
+function removeLockDirectory(path) {
+  try {
+    rmdirSync(path);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+function reclaimStaleLock(lock, quarantine) {
+  if (!staleLock(lock)) return;
+  // Recheck under a separate claim so a stale observation cannot move a new lock.
+  const claim = lock + '.reclaim';
+  try {
+    mkdirSync(claim);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (staleLock(claim)) removeLockDirectory(claim);
+    return;
+  }
+  try {
+    const stat = staleLock(lock);
+    if (!stat) return;
+    try {
+      renameSync(lock, quarantine);
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    if (stat.isDirectory()) {
+      const legacyState = join(quarantine, 'state.json');
+      if (existsSync(legacyState)) unlinkSync(legacyState);
+      rmdirSync(quarantine);
+    } else {
+      unlinkSync(quarantine);
+    }
+  } finally {
+    removeLockDirectory(claim);
+  }
+}
+
 function markTurn(payload, sessionId, cwd, now, isAgy) {
   // PreInvocation also runs after tool calls. Only a new explicit user entry
   // can advance an Antigravity turn after the first invocation.
@@ -225,15 +283,17 @@ function markTurn(payload, sessionId, cwd, now, isAgy) {
   const turnStartMs = Number.isFinite(arrivedAt) ? Math.min(arrivedAt, now) : now;
   mkdirSync(dirname(cacheFile), { recursive: true });
   const lock = cacheFile + '.lock';
-  const temporary = join(lock, 'state.json');
-  const deadline = Date.now() + 80;
+  const temporary = `${cacheFile}.${randomUUID()}.tmp`;
+  const deadline = Date.now() + lockWaitMs;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
   while (true) {
     try {
       mkdirSync(lock);
       break;
     } catch (error) {
       if (error.code !== 'EEXIST' || Date.now() >= deadline) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+      reclaimStaleLock(lock, temporary + '.lock');
+      Atomics.wait(wait, 0, 0, 2);
     }
   }
   try {
@@ -247,24 +307,35 @@ function markTurn(payload, sessionId, cwd, now, isAgy) {
     writeFileSync(temporary, JSON.stringify(Object.fromEntries(recent)));
     renameSync(temporary, cacheFile);
   } finally {
-    if (existsSync(temporary)) unlinkSync(temporary);
-    rmdirSync(lock);
+    try {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    } finally {
+      rmdirSync(lock);
+    }
   }
 }
 
-function guard(payload, now) {
-  const flag = process.argv.indexOf('--event');
-  const hookEvent = payload.hookEventName ?? payload.hook_event_name;
-  const event = flag === -1 ? hookEvent : process.argv[flag + 1];
-  const sessionId = payload.conversationId ?? payload.conversation_id ?? payload.session_id ?? payload.sessionId ?? 'default';
-  const cwd = resolve(payload.cwd || process.cwd());
+function workingDirectory(payload, sessionId) {
+  if (typeof payload.cwd === 'string' && payload.cwd) return resolve(payload.cwd);
+  if (typeof payload.workspace === 'string' && payload.workspace) return resolve(payload.workspace);
+  if (agyPluginPath.test(slash(hostCwd))) {
+    const lastWorkspace = cacheEntries()[sessionId]?.lastWorkspace;
+    return typeof lastWorkspace === 'string' && lastWorkspace ? lastWorkspace : fallbackWorkspace;
+  }
+  return hostCwd;
+}
+
+function guard(payload, now, event, isAgy) {
+  const sessionId = [payload.conversationId, payload.conversation_id, payload.session_id,
+    payload.sessionId, payload.trajectoryId].find((id) => typeof id === 'string' && id) ?? 'default';
+  const cwd = workingDirectory(payload, sessionId);
   if (event === 'turn' || event === 'UserPromptSubmit' || event === 'PreInvocation') {
-    markTurn(payload, sessionId, cwd, now, hookEvent === 'PreInvocation');
+    markTurn(payload, sessionId, cwd, now, isAgy);
     return {};
   }
-  if (event !== 'pre-tool' && event !== 'PreToolUse') return {};
+  if (!isPreTool(event)) return {};
   const targets = writeTargets(payload, cwd).map(controlledTarget).filter(Boolean);
-  if (!targets.length) return {};
+  if (!targets.length) return allow(isAgy);
   const session = cacheEntries()[sessionId];
   const turnStartMs = session?.turnStartMs ?? now - 15000;
   const evaluated = new Map();
@@ -291,17 +362,53 @@ function guard(payload, now) {
     const shown = rel.length <= 16 ? rel : '…' + rel.slice(-15);
     const cause = !sheets.length ? '无变更单' : matched ? '变更单本轮刚改未经用户跨轮确认' : '变更单未列目标文件 ' + shown;
     const reason = 'DENY [agent-easy]: ' + cause + '。读 ~/.agents/skills/agent-easy/SKILL.md。更新 .work/changes/ 五栏单列全文件，确认后下轮再改。';
-    if (payload.toolCall) return { decision: 'deny', reason };
+    if (isAgy) return { decision: 'deny', reason };
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
   }
-  return {};
+  return allow(isAgy);
 }
 
-const now = Date.now();
-let payload;
-try {
-  payload = JSON.parse(readText(0) || '{}');
-} catch {
-  payload = {};
+function readInput() {
+  let timeout;
+  const input = new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    timeout = setTimeout(() => reject(new Error('Hook input timed out')), inputTimeoutMs);
+    process.stdin.on('data', (chunk) => {
+      if (size + chunk.length > maxInputBytes) {
+        process.stdin.pause();
+        reject(new Error('Hook input exceeded size limit'));
+        return;
+      }
+      size += chunk.length;
+      chunks.push(chunk);
+    });
+    process.stdin.once('error', reject);
+    process.stdin.once('end', () => resolve(Buffer.concat(chunks, size).toString('utf8')));
+  });
+  return input.finally(() => clearTimeout(timeout));
 }
-writeSync(1, JSON.stringify(guard(payload ?? {}, now)) + '\n');
+
+async function main() {
+  let raw = '';
+  let event = cliEvent;
+  let isAgy = isAgyContext;
+  try {
+    const now = Date.now();
+    raw = (await readInput()).replace(/^\uFEFF/, '');
+    const payload = JSON.parse(raw || '{}') ?? {};
+    const hookEvent = payload.hookEventName ?? payload.hook_event_name;
+    event ??= hookEvent;
+    isAgy ||= hookEvent === 'PreInvocation' || Object.hasOwn(payload, 'toolCall') || Object.hasOwn(payload, 'trajectoryId');
+    writeSync(1, JSON.stringify(guard(payload, now, event, isAgy)) + '\n');
+  } catch {
+    try {
+      const agyPayload = /"(?:toolCall|trajectoryId)"/.test(raw);
+      writeSync(1, JSON.stringify(allow(isPreTool(event) && (isAgy || agyPayload))) + '\n');
+    } finally {
+      process.exit(0);
+    }
+  }
+}
+
+await main();
