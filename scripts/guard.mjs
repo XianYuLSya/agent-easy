@@ -9,7 +9,6 @@ import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 const home = homedir();
 const hostCwd = process.cwd();
 const agyPluginPath = /\/\.gemini\/config\/plugins\/agent-easy-guard(?:\/|$)/i;
-const fallbackWorkspace = 'D:/Work/xiayuls_workflow';
 const cacheRoot = join(home, '.agents', '.cache');
 const cacheDir = join(cacheRoot, 'agent-easy');
 const sessionsDir = join(cacheDir, 'sessions');
@@ -21,7 +20,7 @@ const configNames = new Set('settings.json,hooks.json,plugins.json,skills.json,p
 const docExtensions = new Set(['.md', '.mdc', '.txt', '.yaml', '.yml', '.json']);
 const exemptPath = /\/(?:\.work\/(?:changes|reports|tmp)|clean|\.git|node_modules|\.agents\/(?:\.cache|backups))\//;
 const codeDirectory = /\/(?:scripts|tools|src|dist|build|bin|test|tests)\//;
-const heading = /^\s*(?:#{1,6}\s+|[-+*]\s+|\d+[.)]\s+)?(?:\*\*)?(改前|改后|改动原因|痛点|期望结果)(?=[\s*：:、]|$)/gm;
+const heading = /^\s*(?:#{1,6}\s+|[-+*]\s+|\d+[.)]\s+)?(?:\*\*)?(改前|改后|改动原因|痛点、阻塞|期望结果)(?=[\s*：:]|$)/gm;
 const canonicalPaths = new Map();
 
 const slash = (path) => path.replaceAll('\\', '/');
@@ -139,7 +138,7 @@ function findSkillRoot(path) {
   if (basename(path).toLowerCase() === 'skill.md') return dirname(path);
   if (!docExtensions.has(extname(path).toLowerCase())) return undefined;
   for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir)) {
-    if (pathKey(dir) === pathKey(home) || pathKey(dir) === 'd:/work') break;
+    if (pathKey(dir) === pathKey(home)) break;
     if (existsSync(join(dir, 'SKILL.md'))) return dir;
   }
 }
@@ -191,11 +190,11 @@ function* workspaceRoots(start) {
 
 function changeSheets(target, cwd, lastWorkspace) {
   const roots = new Map();
-  for (const start of new Set([dirname(target.path), dirname(target.physical), cwd, canonical(cwd)])) {
+  const starts = new Set([dirname(target.path), dirname(target.physical), cwd, canonical(cwd)]);
+  if (lastWorkspace) starts.add(lastWorkspace);
+  for (const start of starts) {
     for (const root of workspaceRoots(start)) roots.set(pathKey(canonical(root)), root);
   }
-  if (typeof lastWorkspace === 'string' && lastWorkspace) roots.set(pathKey(lastWorkspace), lastWorkspace);
-  if (process.platform === 'win32') roots.set(pathKey(fallbackWorkspace), fallbackWorkspace);
   const sheets = [];
   for (const root of roots.values()) {
     const dir = join(root, '.work', 'changes');
@@ -312,7 +311,7 @@ function markTurn(payload, sessionId, cwd, now, isAgy) {
   writeSession(sessionId, {
     turnStartMs,
     updatedAt: Date.now(),
-    lastWorkspace: workspace ?? previous.lastWorkspace ?? null,
+    lastWorkspace: workspace ?? cwd ?? previous.lastWorkspace ?? null,
     agyTurn: agyTurn ?? previous.agyTurn ?? null,
   });
 }
@@ -333,35 +332,25 @@ function guard(payload, now, event, isAgy) {
   }
   if (!isPreTool(event)) return {};
   let session = eventCwd ? undefined : readSession(sessionId);
-  const cwd = eventCwd ?? session?.lastWorkspace ?? fallbackWorkspace;
+  const cwd = eventCwd ?? session?.lastWorkspace ?? hostCwd;
   const targets = writeTargets(payload, cwd).map(controlledTarget).filter(Boolean);
   if (!targets.length) return allow(isAgy);
   session ??= readSession(sessionId);
-  const turnStartMs = session.turnStartMs ?? now - 15000;
   const evaluated = new Map();
   for (const target of targets) {
-    const sheets = changeSheets(target, cwd, session.lastWorkspace);
+    let hasCompliantSheet = false;
     let matched = false;
-    let approved = false;
-    for (const sheet of sheets) {
-      if (!evaluated.has(sheet)) {
-        const text = sheetText(readText(sheet));
-        const mtimeMs = statSync(sheet, { throwIfNoEntry: false })?.mtimeMs;
-        evaluated.set(sheet, { text, mtimeMs });
-      }
-      const { text, mtimeMs } = evaluated.get(sheet);
-      if (!target.identities.some((identity) => matchesTarget(text, identity))) continue;
-      matched = true;
-      if (mtimeMs < turnStartMs) {
-        approved = true;
-        break;
-      }
+    for (const sheet of changeSheets(target, cwd, session.lastWorkspace)) {
+      if (!evaluated.has(sheet)) evaluated.set(sheet, sheetText(readText(sheet)));
+      const text = evaluated.get(sheet);
+      if (!text) continue;
+      hasCompliantSheet = true;
+      matched = target.identities.some((identity) => matchesTarget(text, identity));
+      if (matched) break;
     }
-    if (approved) continue;
-    const rel = target.identities[0].rel;
-    const shown = rel.length <= 16 ? rel : '…' + rel.slice(-15);
-    const cause = !sheets.length ? '无变更单' : matched ? '变更单本轮刚改未经用户跨轮确认' : '变更单未列目标文件 ' + shown;
-    const reason = 'DENY [agent-easy]: ' + cause + '。读 ~/.agents/skills/agent-easy/SKILL.md。更新 .work/changes/ 五栏单列全文件，确认后下轮再改。';
+    if (matched) continue;
+    const cause = hasCompliantSheet ? '现有五栏变更单未覆盖目标路径 ' + target.identities[0].rel : '无五栏合规变更单';
+    const reason = 'DENY [agent-easy]: ' + cause + '。读 agent-easy/SKILL.md，先在 .work/changes/ 立齐覆盖所有目标路径的五栏单再改。';
     if (isAgy) return { decision: 'deny', reason };
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
   }
