@@ -4,7 +4,7 @@ import {
   realpathSync, statSync, writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 
 const home = homedir();
 const hostCwd = process.cwd();
@@ -25,6 +25,7 @@ const canonicalPaths = new Map();
 
 const slash = (path) => path.replaceAll('\\', '/');
 const pathKey = (path) => slash(path).toLowerCase();
+const fileKey = process.platform === 'win32' ? pathKey : slash;
 const isAgyPluginCwd = agyPluginPath.test(slash(hostCwd));
 const isAgyContext = isAgyPluginCwd || agyPluginPath.test(slash(process.argv[1] ?? ''));
 const eventFlag = process.argv.indexOf('--event');
@@ -151,20 +152,14 @@ function controlledTarget(path) {
   for (const variant of new Set([path, physical])) {
     const name = basename(variant).toLowerCase();
     const skillRoot = findSkillRoot(variant);
-    const rel = skillRoot && pathKey(relative(skillRoot, variant));
-    if (rel && codeDirectory.test('/' + rel)) continue;
-    if (promptNames.has(name)) {
-      identities.push({ rel: name });
+    const rel = skillRoot && slash(relative(skillRoot, variant));
+    if (rel && codeDirectory.test('/' + rel.toLowerCase())) continue;
+    if (skillRoot) {
+      identities.push({ rel, skillRoot });
       continue;
     }
-    if (skillRoot) {
-      const names = [basename(skillRoot).toLowerCase()];
-      if (!rel.includes('/')) {
-        const frontmatter = /^---\s*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(readText(join(skillRoot, 'SKILL.md')));
-        const declared = /^name:[ \t]*['"]?([^'"\r\n#]+)['"]?/m.exec(frontmatter?.[1] ?? '');
-        if (declared) names.push(declared[1].trim().toLowerCase());
-      }
-      identities.push({ rel, names });
+    if (promptNames.has(name)) {
+      identities.push({ rel: basename(variant), prompt: true });
       continue;
     }
     const agentsPath = /\/\.agents\/agents\/(.+)/.exec(pathKey(variant));
@@ -200,7 +195,7 @@ function changeSheets(target, cwd, lastWorkspace) {
     const dir = join(root, '.work', 'changes');
     if (!existsSync(dir)) continue;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isFile() && extname(entry.name).toLowerCase() === '.md') sheets.push(join(dir, entry.name));
+      if (entry.isFile() && extname(entry.name).toLowerCase() === '.md') sheets.push({ root, path: join(dir, entry.name) });
     }
   }
   return sheets;
@@ -214,28 +209,80 @@ function expandPath(token) {
   return group[1].split(',').flatMap((part) => expandPath(before + part + after));
 }
 
-function sheetText(raw) {
-  if (new Set([...raw.matchAll(heading)].map((item) => item[1])).size !== 5) return '';
-  const text = pathKey(raw);
-  const expanded = [];
-  for (const token of text.matchAll(/[^\s`"'<>|\[\]()]+/g)) {
-    if (token[0].includes('{')) expanded.push(...expandPath(token[0]));
+function parseSheet(raw) {
+  if (new Set([...raw.matchAll(heading)].map((item) => item[1])).size !== 5) return;
+  const entries = new Set();
+  for (const [, code, quoted, token] of raw.matchAll(/`([^`\r\n]+)`|"([^"\r\n]+)"|([^\s`"'<>|\[\]()，。；：、]+)/g)) {
+    const path = slash(code ?? quoted ?? token.replace(/^\*+|[*,.;!?]+$/g, ''));
+    for (const entry of expandPath(path)) {
+      if (entry.includes('/') || docExtensions.has(extname(entry).toLowerCase())) entries.add(entry);
+    }
   }
-  return [text, ...expanded].join('\n');
+  return { text: pathKey(raw), entries };
 }
 
-function includesPath(text, value) {
-  const word = /[a-z0-9_.-]/;
+function namesSkill(text, value) {
+  const word = /[a-z0-9_./-]/;
   for (let index = text.indexOf(value); index !== -1; index = text.indexOf(value, index + value.length)) {
     if (!word.test(text[index - 1] ?? '') && !word.test(text[index + value.length] ?? '')) return true;
   }
   return false;
 }
 
-function matchesTarget(text, { rel, names }) {
-  if (!names || rel.includes('/')) return includesPath(text, rel);
-  return names.some((name) => includesPath(text, name + '/' + rel) ||
-    (includesPath(text, name) && includesPath(text, rel)));
+function pointsTo(path, physical) {
+  try {
+    return fileKey(canonical(path)) === fileKey(physical);
+  } catch {
+    return false;
+  }
+}
+
+function uniqueSkillPath(root, rel, physical) {
+  const workspace = canonical(root);
+  const fromWorkspace = relative(workspace, physical);
+  if (isAbsolute(fromWorkspace) || /^\.\.(?:\/|$)/.test(slash(fromWorkspace))) return false;
+  const pending = [workspace];
+  try {
+    while (pending.length) {
+      const dir = pending.pop();
+      const candidate = join(dir, rel);
+      if (existsSync(join(dir, 'SKILL.md')) && existsSync(candidate) && !pointsTo(candidate, physical)) return false;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (['.git', '.work', 'clean', 'node_modules'].includes(entry.name)) continue;
+        const child = join(dir, entry.name);
+        if (entry.isDirectory()) pending.push(child);
+        if (entry.isSymbolicLink() && existsSync(join(child, 'SKILL.md'))) {
+          const linked = join(child, rel);
+          if (existsSync(linked) && !pointsTo(linked, physical)) return false;
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function matchesTarget(sheet, root, target) {
+  const inSkill = target.identities.some((identity) => identity.skillRoot);
+  for (const entry of sheet.entries) {
+    const candidate = entry.startsWith('~/') ? resolve(home, entry.slice(2)) : resolve(root, entry);
+    if (pointsTo(candidate, target.physical)) return true;
+    if (isAbsolute(entry) || /^(?:~|\.|\.\.)\//.test(entry)) continue;
+    const entryKey = fileKey(entry);
+    for (const { rel, skillRoot, prompt } of target.identities) {
+      if (prompt && !inSkill && entryKey === fileKey(rel)) return true;
+      if (!skillRoot) continue;
+      const name = basename(skillRoot);
+      if (entryKey.startsWith(fileKey(name) + '/') &&
+        pointsTo(resolve(dirname(skillRoot), entry), target.physical)) return true;
+      if (entryKey !== fileKey(rel) || existsSync(candidate)) continue;
+      const candidateSkill = findSkillRoot(candidate);
+      if (candidateSkill && existsSync(join(candidateSkill, 'SKILL.md'))) continue;
+      if (namesSkill(sheet.text, pathKey(name)) || uniqueSkillPath(root, rel, target.physical)) return true;
+    }
+  }
+  return false;
 }
 
 function writeTargets(payload, cwd) {
@@ -340,12 +387,12 @@ function guard(payload, now, event, isAgy) {
   for (const target of targets) {
     let hasCompliantSheet = false;
     let matched = false;
-    for (const sheet of changeSheets(target, cwd, session.lastWorkspace)) {
-      if (!evaluated.has(sheet)) evaluated.set(sheet, sheetText(readText(sheet)));
-      const text = evaluated.get(sheet);
-      if (!text) continue;
+    for (const { root, path } of changeSheets(target, cwd, session.lastWorkspace)) {
+      if (!evaluated.has(path)) evaluated.set(path, parseSheet(readText(path)));
+      const sheet = evaluated.get(path);
+      if (!sheet) continue;
       hasCompliantSheet = true;
-      matched = target.identities.some((identity) => matchesTarget(text, identity));
+      matched = matchesTarget(sheet, root, target);
       if (matched) break;
     }
     if (matched) continue;
