@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
-  closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
-  realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync,
+  appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  realpathSync, statSync, writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
@@ -15,8 +15,6 @@ const cacheDir = join(cacheRoot, 'agent-easy');
 const sessionsDir = join(cacheDir, 'sessions');
 const maxInputBytes = 32 * 1024 * 1024;
 const inputTimeoutMs = 3000;
-const sessionMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
-const tempMaxAgeMs = 60 * 1000;
 const promptNames = new Set(['gemini.md', 'claude.md', 'agents.md']);
 const codeExtensions = new Set('.ps1,.sh,.bash,.cmd,.bat,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.go,.rs,.java,.c,.cpp,.h,.cs,.exe,.dll,.wasm,.png,.jpg,.svg,.lock'.split(','));
 const configNames = new Set('settings.json,hooks.json,plugins.json,skills.json,package.json,tsconfig.json,workflow.json'.split(','));
@@ -28,8 +26,8 @@ const canonicalPaths = new Map();
 
 const slash = (path) => path.replaceAll('\\', '/');
 const pathKey = (path) => slash(path).toLowerCase();
-const isAgyContext = [hostCwd, process.argv[1]].some((path) =>
-  typeof path === 'string' && agyPluginPath.test(slash(path)));
+const isAgyPluginCwd = agyPluginPath.test(slash(hostCwd));
+const isAgyContext = isAgyPluginCwd || agyPluginPath.test(slash(process.argv[1] ?? ''));
 const eventFlag = process.argv.indexOf('--event');
 const cliEvent = eventFlag === -1 ? undefined : process.argv[eventFlag + 1];
 const isPreTool = (event) => event === 'pre-tool' || event === 'PreToolUse';
@@ -48,74 +46,72 @@ function sessionHash(sessionId) {
   return createHash('sha256').update(sessionId).digest('hex').slice(0, 32);
 }
 
-function legacySession(sessionId) {
-  const sources = [[join(cacheDir, 'state.json'), true], [join(cacheRoot, 'agent-easy-turns.json'), false]];
-  for (const [path, nested] of sources) {
-    try {
-      const raw = readText(path);
-      if (!raw) continue;
-      const state = JSON.parse(raw);
-      const entries = nested ? state?.sessions : state;
-      const record = entries && Object.hasOwn(entries, sessionId) && entries[sessionId];
-      if (Number.isFinite(record?.turnStartMs)) return record;
-    } catch {
-      // Legacy caches are read-only and may be unavailable.
-    }
+function readCache(path) {
+  try {
+    return readText(path);
+  } catch {
+    return '';
   }
+}
+
+function parseCacheRecord(text) {
+  if (!text.trim()) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    // An incomplete or malformed line does not affect other records.
+  }
+}
+
+const rankNumber = (value) => Number.isFinite(value) ? value : -Infinity;
+
+function laterRank([time, order, value], [previousTime, previousOrder, previousValue]) {
+  return time > previousTime || (time === previousTime &&
+    (order > previousOrder || (order === previousOrder && value > previousValue)));
 }
 
 function readSession(sessionId) {
-  try {
-    const record = JSON.parse(readFileSync(join(sessionsDir, `${sessionHash(sessionId)}.json`), 'utf8'));
-    if (Number.isFinite(record?.turnStartMs)) return record;
-  } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return legacySession(sessionId);
-  }
-}
+  const session = {};
+  let workspaceRank = [-Infinity, -Infinity, ''];
+  let agyRank = [-Infinity, -Infinity, ''];
 
-function pruneSessions(now) {
-  for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    const extension = extname(entry.name);
-    const maxAgeMs = extension === '.json' ? sessionMaxAgeMs : extension === '.tmp' ? tempMaxAgeMs : 0;
-    if (!maxAgeMs) continue;
-    const path = join(sessionsDir, entry.name);
-    try {
-      if (now - statSync(path).mtimeMs > maxAgeMs) unlinkSync(path);
-    } catch {
-      // Other processes may have already removed the file.
-    }
-  }
-}
-
-function writeSession(sessionId, turnStartMs) {
-  let temporary;
-  try {
-    mkdirSync(sessionsDir, { recursive: true });
-    const hash = sessionHash(sessionId);
-    const target = join(sessionsDir, `${hash}.json`);
-    temporary = join(sessionsDir, `${hash}.${process.pid}.${randomUUID()}.tmp`);
-    const updatedAt = Date.now();
-    const data = JSON.stringify({ turnStartMs, updatedAt });
-    writeFileSync(temporary, data);
-    try {
-      renameSync(temporary, target);
-      temporary = undefined;
-    } catch (error) {
-      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
-      writeFileSync(target, data);
-    }
-    if (Math.random() < 0.05) pruneSessions(updatedAt);
-  } catch {
-    // Cache failures must not interrupt the hook.
-  } finally {
-    if (temporary) {
-      try {
-        unlinkSync(temporary);
-      } catch {
-        // The temporary file may already be gone.
+  function merge(record) {
+    if (!record || typeof record !== 'object') return;
+    const { turnStartMs, updatedAt, lastWorkspace, agyTurn } = record;
+    if (Number.isFinite(turnStartMs)) session.turnStartMs = Math.max(rankNumber(session.turnStartMs), turnStartMs);
+    if (Number.isFinite(updatedAt)) session.updatedAt = Math.max(rankNumber(session.updatedAt), updatedAt);
+    if (typeof lastWorkspace === 'string' && lastWorkspace.trim() && !lastWorkspace.includes('\0')) {
+      const rank = [rankNumber(turnStartMs), rankNumber(updatedAt), lastWorkspace];
+      if (laterRank(rank, workspaceRank)) {
+        workspaceRank = rank;
+        session.lastWorkspace = lastWorkspace;
       }
     }
+    if (typeof agyTurn === 'string' && agyTurn) {
+      const [createdAt, stepIndex] = agyTurn.split('/');
+      const rank = [rankNumber(Date.parse(createdAt)), rankNumber(Number(stepIndex)), agyTurn];
+      if (laterRank(rank, agyRank)) {
+        agyRank = rank;
+        session.agyTurn = agyTurn;
+      }
+    }
+  }
+
+  const legacy = parseCacheRecord(readCache(join(cacheRoot, 'agent-easy-turns.json')));
+  if (legacy && Object.hasOwn(legacy, sessionId)) merge(legacy[sessionId]);
+  const path = join(sessionsDir, sessionHash(sessionId));
+  merge(parseCacheRecord(readCache(path + '.json')));
+  for (const line of readCache(path + '.jsonl').split('\n')) merge(parseCacheRecord(line));
+  return session;
+}
+
+function writeSession(sessionId, record) {
+  try {
+    mkdirSync(sessionsDir, { recursive: true });
+    const path = join(sessionsDir, `${sessionHash(sessionId)}.jsonl`);
+    appendFileSync(path, JSON.stringify(record) + '\n', { encoding: 'utf8', flag: 'a' });
+  } catch {
+    // Cache failures must not interrupt the hook.
   }
 }
 
@@ -301,45 +297,50 @@ function latestAgyUserInput(transcriptPath) {
   }
 }
 
-function markTurn(payload, sessionId, now, isAgy) {
+function markTurn(payload, sessionId, cwd, now, isAgy) {
   // PreInvocation also runs after tool calls. Only a new explicit user entry
   // can advance an Antigravity turn after the first invocation.
   const agyInput = isAgy && latestAgyUserInput(payload.transcriptPath);
+  const agyTurn = agyInput ? `${agyInput.created_at}/${agyInput.step_index}` : undefined;
   const arrivedAt = Date.parse(agyInput?.created_at);
-  const hasArrival = Number.isFinite(arrivedAt);
-  const turnStartMs = hasArrival ? Math.min(arrivedAt, now) : now;
+  const turnStartMs = Number.isFinite(arrivedAt) ? Math.min(arrivedAt, now) : now;
   const previous = readSession(sessionId);
-  if (previous?.turnStartMs > turnStartMs) return;
-  if (isAgy && previous && (hasArrival ? previous.turnStartMs === turnStartMs : payload.invocationNum > 0)) return;
-  writeSession(sessionId, turnStartMs);
+  if (previous.turnStartMs > turnStartMs) return;
+  if (isAgy && previous.turnStartMs !== undefined &&
+    (agyTurn ? previous.agyTurn === agyTurn : payload.invocationNum > 0)) return;
+  const workspace = cwd ? workspaceRoots(canonical(cwd)).next().value : undefined;
+  writeSession(sessionId, {
+    turnStartMs,
+    updatedAt: Date.now(),
+    lastWorkspace: workspace ?? previous.lastWorkspace ?? null,
+    agyTurn: agyTurn ?? previous.agyTurn ?? null,
+  });
 }
 
-function workingDirectory(payload, sessionId) {
+function workingDirectory(payload) {
   if (typeof payload.cwd === 'string' && payload.cwd) return resolve(payload.cwd);
   if (typeof payload.workspace === 'string' && payload.workspace) return resolve(payload.workspace);
-  if (agyPluginPath.test(slash(hostCwd))) {
-    const lastWorkspace = readSession(sessionId)?.lastWorkspace;
-    return typeof lastWorkspace === 'string' && lastWorkspace ? lastWorkspace : fallbackWorkspace;
-  }
-  return hostCwd;
+  return isAgyPluginCwd ? undefined : hostCwd;
 }
 
 function guard(payload, now, event, isAgy) {
   const sessionId = [payload.conversationId, payload.conversation_id, payload.session_id,
     payload.sessionId, payload.trajectoryId].find((id) => typeof id === 'string' && id) ?? 'default';
+  const eventCwd = workingDirectory(payload);
   if (event === 'turn' || event === 'UserPromptSubmit' || event === 'PreInvocation') {
-    markTurn(payload, sessionId, now, isAgy);
+    markTurn(payload, sessionId, eventCwd, now, isAgy);
     return {};
   }
   if (!isPreTool(event)) return {};
-  const cwd = workingDirectory(payload, sessionId);
+  let session = eventCwd ? undefined : readSession(sessionId);
+  const cwd = eventCwd ?? session?.lastWorkspace ?? fallbackWorkspace;
   const targets = writeTargets(payload, cwd).map(controlledTarget).filter(Boolean);
   if (!targets.length) return allow(isAgy);
-  const session = readSession(sessionId);
-  const turnStartMs = session?.turnStartMs ?? now - 15000;
+  session ??= readSession(sessionId);
+  const turnStartMs = session.turnStartMs ?? now - 15000;
   const evaluated = new Map();
   for (const target of targets) {
-    const sheets = changeSheets(target, cwd, session?.lastWorkspace);
+    const sheets = changeSheets(target, cwd, session.lastWorkspace);
     let matched = false;
     let approved = false;
     for (const sheet of sheets) {
