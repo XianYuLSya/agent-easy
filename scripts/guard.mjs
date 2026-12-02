@@ -109,7 +109,7 @@ function writeSession(sessionId, record) {
   try {
     mkdirSync(sessionsDir, { recursive: true });
     const path = join(sessionsDir, `${sessionHash(sessionId)}.jsonl`);
-    appendFileSync(path, JSON.stringify(record) + '\n', { encoding: 'utf8', flag: 'a' });
+    appendFileSync(path, '\n' + JSON.stringify(record) + '\n', { encoding: 'utf8', flag: 'a' });
   } catch {
     // Cache failures must not interrupt the hook.
   }
