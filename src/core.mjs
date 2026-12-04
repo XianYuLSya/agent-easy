@@ -22,7 +22,6 @@ const META_COMMENT = /^<!--((?:(?!-->)[^\r\n])*)-->[ \t]*(?:\r?\n|$)/;
 const FRONTMATTER = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m;
 const NO_TICKETS = '无待办反馈';
 export const MAX_ADD_LENGTH = 600;
-export const DEFAULT_AUDIT_DAYS = 7;
 
 function stripTargetPrefix(raw) {
   let name = typeof raw === 'string' ? raw.trim() : '';
@@ -851,7 +850,7 @@ export function submitLegacyFeedback({ name, title, content } = {}, options = {}
   return feedback({ target: name, add: heading ? '# ' + heading + '\n\n' + body : body }, { ...options, legacy: true });
 }
 
-export function audit(cwd, days = DEFAULT_AUDIT_DAYS, options = {}) {
+export function audit(cwd, days = 7, options = {}) {
   if (!Number.isSafeInteger(days) || days < 0) throw new Error('体检天数无效；请填写非负整数');
   const current = repository(path.resolve(cwd));
   if (!current) throw new Error('缺少 Git 工作区；请从仓内运行 audit 或指定 --cwd');
@@ -874,7 +873,7 @@ export function audit(cwd, days = DEFAULT_AUDIT_DAYS, options = {}) {
       const archived = invalid ? 0 : links.filter(link => verifiedArchive(root, link)).length;
       const all = links.length > 0 && archived === links.length;
       const age = Math.max(0, (Date.now() - Number(info.mtimeMs)) / 86400000);
-      if (days > 0 && !all && age <= days) continue;
+      if (!all && age <= days) continue;
       const status = invalid ? '关联格式无效' : links.length ? '已归档 ' + archived + '/' + links.length : '未关联';
       rows.push((index ? '主仓 ' : '') + '.work/changes/' + entry.name + ' | ' + Math.floor(age) + ' 天 | ' +
         status + ' | ' + (owner ? '归属 ' + owner : '需查责任人'));

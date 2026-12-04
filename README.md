@@ -16,15 +16,9 @@ node install.mjs
 
 恢复反馈箱时，将快照复制到独立目录并保留硬链接关系。核对待办和归档后再切换反馈箱。
 
-## 规范和写前守卫
-
-八条规范集中在 [SKILL.md](SKILL.md)。原来的四份细则链接仍可跳转到同一正文。新任务免建五栏变更单，旧单可继续用 `agent-easy audit` 体检。
-
-任务点名本套件、写明受管路径或带有已明确的受管范围时，宿主会在写入前送达规范。同一会话和物理工作树只接收一次同一版本。若守卫首次在写入时识别到受管目标，它会拦下该批写入并给出一整条读规命令。原样执行命令，读完输出后重试写入。
-
 ## 反馈
 
-MCP 服务键为 `agent-feedback`，工具名为 `feedback`。Antigravity 默认直接展示 `feedback`，已显式关闭 `eager` 的配置继续生效。普通新增、查单和结案默认静默。Antigravity 用户可选用桥接适配，向已置顶的维护会话发送显式紧急反馈或阶段汇总。
+MCP 服务键为 `agent-feedback`，工具名为 `feedback`。普通新增、查单和结案默认静默。Antigravity 用户可选用桥接适配，向已置顶的维护会话发送显式紧急反馈或阶段汇总。按需加载 [反馈与闭环](反馈与闭环.md)。
 
 ```sh
 agent-easy 文档生成器 "导出遗漏表头。复用预览列定义。"
@@ -32,10 +26,10 @@ agent-easy 文档生成器
 agent-easy bind 文档生成器
 agent-easy digest 文档生成器
 agent-easy -d <单号> --commit <已验证提交号>
-agent-easy audit 0
+agent-easy audit
 ```
 
-已有脚本可继续使用 `agent-feedback`。`agent-easy audit` 默认列出超过七天或关联反馈已全部归档的旧单，`agent-easy audit 0` 列出全部旧单。运行 `agent-easy --help` 查看参数。
+已有脚本可继续使用 `agent-feedback`。运行 `agent-easy --help` 查看参数。
 
 ## 交流
 

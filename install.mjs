@@ -101,7 +101,7 @@ function guardSmoke(exe, runner, env, cwd, commands, clients = [false, true]) {
     for (const agy of clients) {
       const input = JSON.stringify(agy ? { trajectoryId: 'fixture', toolCall: {} } : {});
       const launch = { input, cwd: commands && !agy ? env.HOME : cwd, env, label: '守卫冒烟' };
-      const output = commands ? run((agy ? commands.agy : commands.native)[index], [], { ...launch, shell: true })
+      const output = commands ? run(agy ? commands[index].agy : commands[index].native, [], { ...launch, shell: true })
         : run(exe, [runner, '--event', event], launch);
       const expected = agy && event === 'pre-tool' ? { decision: 'allow' } : {};
       if (!isDeepStrictEqual(JSON.parse(output), expected)) throw new Error(`守卫 ${event} 回包不符`);
@@ -115,7 +115,7 @@ function internalRoot() {
     path.relative(skillRoot, path.join(repo, 'skills', '工程', 'agent-easy')) === '' ? repo : undefined;
 }
 
-function prepareRuntime(runtime, scratch, env, previous, home, directory, readCommand) {
+function prepareRuntime(runtime, scratch, env, previous, home, directory) {
   for (const rel of runtimeFiles) copyVerifiedFile(path.join(packageRoot, rel), path.join(runtime, rel));
   const skill = path.join(runtime, 'skills', 'agent-easy');
   for (const rel of skillFiles) copyVerifiedFile(path.join(skillRoot, rel), path.join(skill, rel));
@@ -139,7 +139,7 @@ function prepareRuntime(runtime, scratch, env, previous, home, directory, readCo
   if (!run(process.execPath, [cli, 'install-smoke'], options).includes(fixture)) throw new Error('反馈 CLI 未读回冒烟反馈');
   mcpSmoke(runtime, isolated);
   guardSmoke(process.execPath, path.join(runtime, 'hooks/guard-runner.mjs'), isolated, mock);
-  atomic(path.join(runtime, 'install-feedback.json'), json({ home, directory, readCommand }));
+  atomic(path.join(runtime, 'install-feedback.json'), json({ home, directory }));
 }
 
 function apply(item, backup, slot, before) {
@@ -281,7 +281,6 @@ export async function install(options = {}, env = process.env) {
   const pointer = path.join(installation, 'latest.json');
   const activeFile = path.join(installation, 'active.json');
   const gemini = path.join(home, '.gemini', 'config');
-  const agyMcp = path.join(gemini, 'mcp_config.json');
   const plugin = path.join(gemini, 'plugins', guard);
   const legacyPlugin = path.join(gemini, 'plugins', service);
   const codex = path.join(home, '.codex');
@@ -375,7 +374,7 @@ export async function install(options = {}, env = process.env) {
     const claudeInstalled = Boolean(stat(claude) || stat(claudeMcp));
     const codexInstalled = Boolean(stat(codex));
     const commands = installing && (agyInstalled || claudeInstalled || codexInstalled) ? hookCommands(process.execPath, home, hookRoot, version) : undefined;
-    const native = commands?.native ?? [];
+    const native = commands?.map(command => command.native) ?? [];
     const repo = internalRoot();
     const roots = [path.join(runtime, 'hooks/guard-runner.mjs'), path.join(previousRuntime, 'hooks/guard-runner.mjs')];
     if (repo) roots.push(path.join(repo, 'projects/agent-easy/tools/long-term/guard-runner.mjs'));
@@ -391,14 +390,15 @@ export async function install(options = {}, env = process.env) {
     const setJson = (target, data) => {
       if (!isDeepStrictEqual(config(target), data) || (!stat(target) && Object.keys(data).length)) add(target, { bytes: json(data), json: true });
     };
-    const setMcp = (target, spec, create = false, agyLegacy) => {
-      if (create || stat(target)) { observe(target); setJson(target, updateMcp(target, spec, agyLegacy)); }
+    const setMcp = (target, spec, create = false) => {
+      if (create || stat(target)) { observe(target); setJson(target, updateMcp(target, spec)); }
     };
     const setSkills = (target, enabled, legacy) => { observe(target); setJson(target, manageSkills(target, home, enabled, legacy)); };
     const source = path.join(packageRoot, 'hooks', 'guard-runner.mjs');
     const legacyMcp = path.join(legacyPlugin, 'mcp_config.json');
     const legacyConfig = path.join(gemini, 'config.json');
-    const cleanLegacyMcp = (old = config(legacyMcp)) => {
+    const cleanLegacyMcp = () => {
+      const old = config(legacyMcp);
       setMcp(legacyMcp, undefined);
       const peers = Object.keys(old.mcpServers ?? old).some(name => name !== service);
       if (!peers) {
@@ -434,7 +434,7 @@ export async function install(options = {}, env = process.env) {
     } else {
       if (installing) {
         if (stat(runtime) && (!stat(runtime).isDirectory() || within(runtime, path.resolve(packageRoot)))) throw new Error('运行体落点与安装源重叠或不是实体目录');
-        prepareRuntime(staged, scratch, env, previousRuntime, home, feedback, commands?.readCommand);
+        prepareRuntime(staged, scratch, env, previousRuntime, home, feedback);
         add(currentRuntime, { source: staged, dependency: true });
         if (hookRoot && !stat(hookRoot)) add(hookRoot, { link: runtime, dependency: true });
       }
@@ -454,9 +454,8 @@ export async function install(options = {}, env = process.env) {
       setMcp(path.join(home, '.agents', 'mcp.json'), server, installing);
       if (agyInstalled) {
         if (sync) {
-          const legacy = config(legacyMcp);
-          setMcp(agyMcp, server, installing, legacy);
-          cleanLegacyMcp(legacy);
+          setMcp(path.join(gemini, 'mcp_config.json'), server, installing);
+          cleanLegacyMcp();
         }
         setSkills(path.join(gemini, 'skills.json'), installing);
         if (installing) {
@@ -466,9 +465,9 @@ export async function install(options = {}, env = process.env) {
           erase(agyRunner, { late: true });
           erase(agyVersion, { late: true });
         }
-        setJson(agyHooksFile, agyHooks(config(agyHooksFile), commands?.agy, owns('agy')));
+        setJson(agyHooksFile, agyHooks(config(agyHooksFile), commands?.map(command => command.agy), owns('agy')));
       }
-      if (claudeInstalled) setJson(claudeHooks, updateHooks(config(claudeHooks), nativeHooks(commands?.native, 'Edit|Write|MultiEdit'), owns('claude'), hookEvents));
+      if (claudeInstalled) setJson(claudeHooks, updateHooks(config(claudeHooks), nativeHooks(installing ? native : undefined), owns('claude'), hookEvents));
       if (sync) setMcp(claudeMcp, server && { type: 'stdio', ...server });
       if (!installing) {
         for (const alias of aliases) {
@@ -482,7 +481,7 @@ export async function install(options = {}, env = process.env) {
       const old = config(codexHooks);
       observe(codexConfig);
       const validate = options.retire ? command => ownsHook(command, { host: 'codex', kind: 'stop', home }) : owns('codex');
-      const next = options.retire ? updateHooks(old, {}, validate, ['Stop']) : updateHooks(old, nativeHooks(commands?.native, 'apply_patch'), validate, hookEvents);
+      const next = options.retire ? updateHooks(old, {}, validate, ['Stop']) : updateHooks(old, nativeHooks(installing ? native : undefined), validate, hookEvents);
       const contents = json(next);
       const executable = options.codex ?? env.AGENT_EASY_CODEX ?? findCodex(home, env);
       const prepared = await prepareCodexConfig({ executable, scratch: path.join(scratch, 'codex'), cwd: installation, env: isolated,
@@ -493,7 +492,7 @@ export async function install(options = {}, env = process.env) {
     }
 
     if (installing) add(activeFile, { bytes: json({ installed: true, version, hookRoot, hookRoots: aliases, feedbackRoot: feedback,
-      hooks: { agy: commands?.agy, claude: native, codex: native }, synced: sync || active.synced }), dependency: true });
+      hooks: { agy: commands?.map(command => command.agy), claude: native, codex: native }, synced: sync || active.synced }), dependency: true });
     else if (options.uninstall) erase(activeFile);
 
     plan.sort((a, b) => Number(Boolean(a.late)) - Number(Boolean(b.late)));

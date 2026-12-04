@@ -138,21 +138,11 @@ test('stdio discovery exposes exactly the flat contract and keeps the service an
   assert.equal(tool.description, '记录、查询或结案反馈');
   assert.deepEqual(Object.keys(tool.inputSchema.properties), ['target', 'add', 'done', 'urgent', 'bind', 'notify', 'proof', 'sheet']);
   assert.equal(tool.inputSchema.additionalProperties, false);
-  assert.deepEqual(tool.inputSchema.dependentRequired, { done: ['proof'] });
-  assert.match(tool.inputSchema.properties.done.description, /唯一的四位尾号/);
-  assert.match(tool.inputSchema.properties.proof.description, /随 done 必填/);
-  assert.equal(tool.inputSchema.properties.sheet.type, 'string');
   const id = idFrom(value(result[2]));
   assert.equal(value(result[3]), '[' + id + '] # 旧入口\n\n正文');
   assert.deepEqual(single(box, { extra: true }), {
     content: [{ type: 'text', text: '反馈参数无效；请按 feedback 说明填写参数' }], isError: true,
   });
-  const done = [id.slice(-4)];
-  assert.deepEqual(single(box, { done }), {
-    content: [{ type: 'text', text: '归档缺少凭据；请附已验证的提交号或结案依据' }], isError: true,
-  });
-  assert.ok(exists(box.pending(id)));
-  assert.equal(value(single(box, { done, proof: reason })), '已归档: 1');
 });
 
 test('Content-Length accepts split UTF-8, multi-header frames and queued reads', async t => {
@@ -712,7 +702,6 @@ test('CLI environment session resolves a Git repository but cannot authorize she
   const sheet = sheetFile(repo, 'owner.md', firstId, [target + '/' + sampleId]);
   const commit = git(repo, 'rev-parse', 'HEAD');
   put(box.pending(sampleId), '待办');
-  assert.doesNotMatch(ok(box.node([cli, '--help'])), /--sheet/);
   assert.equal(ok(box.node([cli, '--cwd', unrelated, '-d', sampleId, '--commit', commit, '--sheet', sheet.relative])), '已归档: 1\n');
   assert.ok(exists(box.archived(sampleId)) && exists(sheet.file));
   assert.ok(!exists(path.join(repo, 'clean')));
@@ -784,22 +773,14 @@ test('audit reads both source worktrees, applies age or full closure, and keeps 
   const all = sheetFile(linked, 'all.md', secondId, [target + '/' + sampleId]);
   const fresh = sheetFile(linked, 'fresh.md', firstId, [target + '/20200101-000002-bbbb']);
   const age = new Date(Date.now() - 8 * 86400000);
-  const future = new Date(Date.now() + 86400000);
   fs.utimesSync(old.file, age, age);
-  fs.utimesSync(fresh.file, future, future);
   const archived = put(box.archived(sampleId), '已归档');
   const before = [old.file, all.file, fresh.file, archived].map(file => [text(file), fs.statSync(file).mtimeMs]);
   const result = audit(linked, 7, box.options);
   assert.match(result, /主仓 \.work\/changes\/old.md .* 8 天 .* 需查责任人/);
   assert.match(result, /all.md .* 已归档 1\/1 .* test-app-window-two/);
   assert.doesNotMatch(result, /fresh.md/);
-  assert.equal(ok(box.node([cli, 'audit', '--help'])),
-    'agent-easy audit [天数]\n天数  默认为 7 天，0 列出全部变更单。\n');
-  assert.equal(ok(box.node([cli, 'audit', '--cwd', linked])).trim(), result);
   assert.equal(ok(box.node([cli, 'audit', '7', '--cwd', linked])).trim(), result);
-  const full = ok(box.node([cli, 'audit', '0', '--cwd', linked])).trim();
-  assert.deepEqual(full.split('\n').filter(line => !line.includes('fresh.md')), result.split('\n'));
-  assert.match(full, /fresh\.md \| 0 天 \| 已归档 0\/1/);
   assert.deepEqual([old.file, all.file, fresh.file, archived].map(file => [text(file), fs.statSync(file).mtimeMs]), before);
   assert.ok(!exists(box.registry) && !exists(path.join(linked, 'clean')));
 });

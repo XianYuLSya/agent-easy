@@ -17,23 +17,11 @@ export function section(value, label) {
   return value;
 }
 
-export function updateMcp(file, server, agyLegacy) {
+export function updateMcp(file, server) {
   const config = readObject(file);
   const servers = section(config.mcpServers, 'mcpServers');
   const flat = config.mcpServers === undefined && (Object.hasOwn(config, service) || Object.values(config).some(value =>
     isObject(value) && (typeof value.command === 'string' || typeof value.url === 'string')));
-  if (agyLegacy && server) {
-    const legacy = section((agyLegacy.mcpServers ?? agyLegacy)[service], service);
-    const previous = section((flat ? config : servers)[service], service);
-    const legacyTools = section(legacy.tools, `${service}.tools`);
-    const tools = section(previous.tools, `${service}.tools`);
-    const legacyFeedback = section(legacyTools.feedback, `${service}.tools.feedback`);
-    const feedback = section(tools.feedback, `${service}.tools.feedback`);
-    server = {
-      ...server,
-      tools: { ...legacyTools, ...tools, feedback: { eager: true, ...legacyFeedback, ...feedback } },
-    };
-  }
   if (flat && server) config[service] = server;
   else {
     delete config[service];
@@ -104,11 +92,11 @@ export function updateHooks(config, wanted, owns, events) {
   return config;
 }
 
-export function nativeHooks(commands, matcher) {
+export function nativeHooks(commands) {
   if (!commands) return {};
   return {
     UserPromptSubmit: { hooks: [{ type: 'command', command: commands[0] }] },
-    PreToolUse: { matcher, hooks: [{ type: 'command', command: commands[1] }] },
+    PreToolUse: { matcher: '.*', hooks: [{ type: 'command', command: commands[1] }] },
   };
 }
 
@@ -161,13 +149,10 @@ export function hookCommands(node, home, hookRoot, version) {
   if (!executable || !runtime || !safeToken(runtime)) {
     throw new Error('守卫需要无空格的 Node 和启动路径；请提供无空格的 --hook-root 或使用可用短路径');
   }
-  const readCommand = `${posix(executable)} ${posix(path.join(runtime, version, 'hooks', 'guard-runner.mjs'))}`;
-  const events = ['turn', 'pre-tool'];
-  return {
-    readCommand,
-    native: events.map(event => `${readCommand} --event ${event}`),
-    agy: events.map(event => `${executable} hooks/guard-runner.mjs --event ${event}`),
-  };
+  return ['turn', 'pre-tool'].map(event => ({
+    native: `${posix(executable)} ${posix(path.join(runtime, version, 'hooks', 'guard-runner.mjs'))} --event ${event}`,
+    agy: `${executable} hooks/guard-runner.mjs --event ${event} --antigravity --version ${version}`,
+  }));
 }
 
 export function wrappers(node, entry, home, feedback) {
