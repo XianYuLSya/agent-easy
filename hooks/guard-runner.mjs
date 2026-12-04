@@ -61,7 +61,8 @@ async function loadCachedGuard() {
 }
 
 const mountedAgy = relative(agyMount, here) === '';
-if (!agy && versionIndex === -1 && (mountedAgy || !existsSync(join(localRuntime, guardScript)))) {
+// Commands already cached by AGY can still carry the version from before a switch.
+if (mountedAgy || (!agy && versionIndex === -1 && !existsSync(join(localRuntime, guardScript)))) {
   await loadCachedGuard();
 } else {
   const version = versionIndex === -1 ? '' : checkedVersion(process.argv[versionIndex + 1]);

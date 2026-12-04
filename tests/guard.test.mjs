@@ -1,43 +1,33 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import {
-  appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
+  appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { skillRoot } from '../src/layout.mjs';
 
-const guardUrl = pathToFileURL(join(skillRoot, 'scripts', 'guard.mjs')).href;
+const guardFile = join(skillRoot, 'scripts', 'guard.mjs');
+const ruleName = 'SKILL.md';
+const source = readFileSync(join(skillRoot, ruleName), 'utf8');
+const headerEnd = /\n---[ \t]*\r?\n/.exec(source);
+const rules = source.slice(headerEnd.index + headerEnd[0].length);
+const runnerFile = new URL('../hooks/guard-runner.mjs', import.meta.url);
 const windows = process.platform === 'win32';
 const timeout = 5_000;
-const target = 'document-export';
-const skillPath = 'skills/' + target;
+const name = 'document-export';
+const skillPath = 'skills/' + name;
 const notes = skillPath + '/notes.md';
-const firstId = '20240101-100000-a1b2';
-const secondId = '20240101-100001-b2c3';
-const headings = ['改前', '改后', '改动原因', '痛点、阻塞', '期望结果'];
 const allowAgy = '{"decision":"allow"}\n';
 const allowOther = '{}\n';
 
 function write(path, content) {
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, content, 'utf8');
-}
-
-function sheet(workspace, name, entries, metadata = []) {
-  const path = join(workspace, '.work', 'changes', name + '.md');
-  const listing = entries.map(entry => '- `' + entry + '`').join('\n');
-  write(path, [...metadata, ...headings.map(heading => '## ' + heading), listing].join('\n'));
-  return path;
-}
-
-function skill(workspace, path = skillPath, name = target) {
-  write(join(workspace, path, 'SKILL.md'), '---\nname: ' + name + '\n---\n');
-  write(join(workspace, path, 'notes.md'), '# Notes\n');
+  writeFileSync(path, content);
 }
 
 function sandboxDirectory(t, base) {
@@ -54,59 +44,98 @@ function sandboxDirectory(t, base) {
 function sandbox(t) {
   const work = resolve('.work');
   const temporary = sandboxDirectory(t, join(work, 'tmp', 'agent-easy'));
-  // The guard exempts managed temp paths, including when reached through a link.
+  // Managed targets must be outside the guard's exempt temp path.
   const workspaces = sandboxDirectory(t, work);
   const workspace = join(workspaces, 'main');
-  skill(workspace);
-  mkdirSync(join(workspace, '.work', 'changes'), { recursive: true });
-
+  mkdirSync(join(workspace, '.git'), { recursive: true });
+  write(join(workspace, skillPath, 'SKILL.md'), '---\nname: ' + name + '\n---\n');
+  write(join(workspace, notes), '# Notes\n');
   const home = join(temporary, 'home');
   const agy = join(home, '.gemini', 'config', 'plugins', 'agent-easy-guard');
-  const runner = 'hooks/guard-runner.mjs';
-  const otherRunner = join(home, runner);
-  const launch = 'await import(' + JSON.stringify(guardUrl) + ');\n';
-  write(join(agy, runner), launch);
-  write(otherRunner, launch);
+  const nativeRunner = join(home, 'hooks', 'guard-runner.mjs');
+  const agyRunner = join(agy, 'hooks', 'guard-runner.mjs');
+  const launch = 'await import(' + JSON.stringify(pathToFileURL(guardFile).href) + ');\n';
+  write(nativeRunner, launch);
+  write(agyRunner, launch);
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   delete env.AGENT_FEEDBACK_DIR;
   const cache = join(home, '.agents', '.cache');
+  const transcriptPath = join(home, 'transcript.jsonl');
+  const options = { env, encoding: 'utf8', timeout, windowsHide: true };
 
-  function invoke(event, payload, { agyHost = false, verbatim = false } = {}) {
-    const input = typeof payload === 'string' ? payload : JSON.stringify(payload);
-    const started = performance.now();
-    const result = spawnSync(process.execPath, [agyHost ? runner : otherRunner, '--event', event], {
-      cwd: agyHost ? agy : workspace, env, input, encoding: 'utf8', timeout,
-      windowsHide: true, windowsVerbatimArguments: verbatim,
-    });
-    assert.ifError(result.error);
-    assert.equal(result.signal, null);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stderr, '');
-    return { stdout: result.stdout, elapsedMs: performance.now() - started };
+  function invocation(event, payload, { agyHost = false, runner, verbatim = false } = {}) {
+    return {
+      args: [runner ?? (agyHost ? agyRunner : nativeRunner), '--event', event],
+      input: typeof payload === 'string' ? payload : JSON.stringify(payload),
+      options: { ...options, cwd: agyHost ? agy : workspace, windowsVerbatimArguments: verbatim },
+    };
   }
 
-  return { workspace, workspaces, home, env, cache, invoke };
+  function invoke(event, payload, settings) {
+    const call = invocation(event, payload, settings);
+    const result = spawnSync(process.execPath, call.args, { ...call.options, input: call.input });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    return result.stdout;
+  }
+
+  function invokeAsync(event, payload, settings = {}) {
+    const call = invocation(event, payload, settings);
+    return new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, call.args, call.options, (error, stdout, stderr) => {
+        if (error) reject(error);
+        else if (stderr) reject(new Error(stderr));
+        else resolve(stdout);
+      });
+      child.stdin.on('error', reject);
+      if (settings.leaveInputOpen) child.stdin.write(call.input);
+      else child.stdin.end(call.input);
+    });
+  }
+
+  function read(command) {
+    const [exe, ...args] = command.split(' ');
+    const result = spawnSync(exe, args, { ...options, cwd: workspace });
+    assert.ifError(result.error);
+    return result;
+  }
+
+  function userInput(content, step = 1, source = 'USER_EXPLICIT') {
+    appendFileSync(transcriptPath, JSON.stringify({
+      type: 'USER_INPUT', source, content, step_index: step,
+      created_at: new Date(1_700_000_000_000 + step * 1_000).toISOString(),
+    }) + '\n');
+  }
+
+  function turn(fields = {}) {
+    return {
+      hookEventName: 'PreInvocation', trajectoryId: 'fixture-session', invocationNum: 0,
+      workspace, transcriptPath, ...fields,
+    };
+  }
+
+  return { workspace, workspaces, home, cache, transcriptPath, nativeRunner, agyRunner, invocation, invoke, invokeAsync, read, userInput, turn };
 }
 
-function preTool(fixture, tool_name, tool_input) {
-  return fixture.invoke('pre-tool', {
-    hook_event_name: 'PreToolUse', session_id: 'sample-session', cwd: fixture.workspace, tool_name, tool_input,
-  }).stdout;
+function native(f, tool_name = 'Edit', tool_input = { file_path: notes }, fields = {}) {
+  return { hook_event_name: 'PreToolUse', session_id: 'fixture-session', cwd: f.workspace, tool_name, tool_input, ...fields };
 }
 
-function agyEdit(fixture, trajectoryId, path) {
-  return fixture.invoke('pre-tool', {
-    trajectoryId, toolCall: { name: 'replace_file_content', args: { TargetFile: path } },
-  }, { agyHost: true }).stdout;
+function agy(path = notes, fields = {}) {
+  return {
+    hookEventName: 'PreToolUse', trajectoryId: 'fixture-session',
+    toolCall: { name: 'replace_file_content', args: { TargetFile: path } }, ...fields,
+  };
 }
 
-function codexPatch(fixture, lines) {
-  return preTool(fixture, 'apply_patch', { command: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
+function patch(f, lines, fields) {
+  return native(f, 'apply_patch', { command: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') }, fields);
 }
 
-function denied(stdout, agy = false) {
+function denied(stdout, antigravity = false) {
   const result = JSON.parse(stdout);
-  if (agy) {
+  if (antigravity) {
     assert.equal(result.decision, 'deny');
     return result.reason;
   }
@@ -116,9 +145,26 @@ function denied(stdout, agy = false) {
   return output.permissionDecisionReason;
 }
 
-function sessionPath(cache, id) {
-  const hash = createHash('sha256').update(id).digest('hex').slice(0, 32);
-  return join(cache, 'agent-easy', 'sessions', hash);
+function request(stdout, runner, antigravity = false) {
+  const reason = denied(stdout, antigravity);
+  const command = reason.slice(reason.indexOf(process.execPath));
+  assert.deepEqual(command.split(' ').slice(0, 3), [process.execPath, runner, '--read-rules'], reason);
+  assert.match(command, / --read-rules [a-f0-9]{64}$/);
+  return command;
+}
+
+function assertRead(f, command, expected = rules) {
+  const result = f.read(command);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout, expected);
+}
+
+function assertRejected(f, command) {
+  const result = f.read(command);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /无法登记规则读取/);
 }
 
 function git(cwd, ...args) {
@@ -129,299 +175,457 @@ function git(cwd, ...args) {
   assert.equal(result.status, 0, result.stderr);
 }
 
-test('Claude Code accepts a new five-column sheet and blocks uncovered writes', t => {
+test('the three hosts recover through their runner and isolate sessions', t => {
   const f = sandbox(t);
-  const turn = f.invoke('turn', { hook_event_name: 'UserPromptSubmit', session_id: 'sample-session', cwd: f.workspace });
-  assert.equal(turn.stdout, allowOther);
-  assert.match(denied(preTool(f, 'Edit', { file_path: notes })), /五栏/);
-  sheet(f.workspace, 'legacy', [notes]);
-  assert.equal(preTool(f, 'Edit', { file_path: notes, old_string: 'Notes', new_string: 'Guide' }), allowOther);
-  assert.match(denied(preTool(f, 'Write', { file_path: skillPath + '/other.md', content: 'Draft' })), /未覆盖目标路径/);
-  assert.equal(f.invoke('pre-tool', '{bad input').stdout, allowOther);
-});
-
-test('Codex checks update, add, delete and move paths across sheets', t => {
-  const f = sandbox(t);
-  const entries = [
-    ['Update File', notes],
-    ['Add File', skillPath + '/added.md'],
-    ['Delete File', skillPath + '/removed.md'],
-    ['Move to', skillPath + '/moved.md'],
+  const legacySheet = join(f.workspace, '.work', 'changes', 'legacy.md');
+  const legacyContents = '## 改前\n## 改后\n## 改动原因\n## 痛点、阻塞\n## 期望结果\n- ' + notes;
+  write(legacySheet, legacyContents);
+  const calls = [
+    [native(f), {}, f.nativeRunner, allowOther],
+    [patch(f, ['*** Update File: ' + notes], { session_id: 'codex-fixture-session' }), {}, f.nativeRunner, allowOther],
+    [agy(notes, { workspace: f.workspace }), { agyHost: true }, f.agyRunner, allowAgy],
   ];
-  const patch = entries.map(([action, entry]) => '*** ' + action + ': ' + entry);
-  const paths = entries.map(([, entry]) => entry);
-  for (let index = 0; index < paths.length; index += 1) {
-    sheet(f.workspace, 'partial', paths.filter((_, position) => position !== index));
-    assert.ok(denied(codexPatch(f, patch)).includes(paths[index].split('/').at(-1)));
+  for (const [payload, options, runner, allow] of calls) {
+    const edit = () => f.invoke('pre-tool', payload, options);
+    const command = request(edit(), runner, options.agyHost);
+    assert.notEqual(request(edit(), runner, options.agyHost), command);
+    assertRead(f, command);
+    assert.equal(edit(), allow);
   }
-  sheet(f.workspace, 'second', [paths.at(-1)]);
-  assert.equal(codexPatch(f, patch), allowOther);
+  assert.equal(readFileSync(legacySheet, 'utf8'), legacyContents);
 });
 
-test('Antigravity reads 150 KB and retrieves the turn workspace from JSONL', t => {
+test('ordinary writes, reads and shell tools leave guard state empty', t => {
+  const f = sandbox(t);
+  for (const file_path of ['roles.md', 'README.md', 'package.json', 'settings.json', skillPath + '/scripts/guide.md',
+    skillPath + '/example.js', '.work/changes/SKILL.md', 'clean/SKILL.md']) {
+    assert.equal(f.invoke('pre-tool', native(f, 'Write', { file_path }, { session_id: undefined })), allowOther, file_path);
+  }
+  assert.equal(f.invoke('pre-tool', native(f, 'Bash', { command: 'node --version' })), allowOther);
+  assert.equal(f.invoke('pre-tool', native(f, 'Read', { file_path: notes })), allowOther);
+  assert.equal(f.invoke('pre-tool', '{bad input'), allowOther);
+  assert.equal(existsSync(f.cache), false);
+});
+
+test('Antigravity early delivery uses the latest explicit user content and the nested injection shape', t => {
+  const f = sandbox(t);
+  const turn = fields => f.invoke('turn', f.turn(fields), { agyHost: true });
+  f.userInput('Update ' + notes);
+  f.userInput('<USER_REQUEST>Check the build</USER_REQUEST><ADDITIONAL_METADATA>Update ' + notes + '</ADDITIONAL_METADATA>', 2);
+  f.userInput('Update ' + notes, 3, 'SYSTEM');
+  assert.equal(turn({ lastUserInput: 'Update ' + notes, metadata: { scope: notes } }), allowOther);
+  assert.match(denied(f.invoke('pre-tool', agy(), { agyHost: true }), true), /--read-rules/);
+  f.userInput('<USER_REQUEST>\nUpdate ' + notes + '\n</USER_REQUEST>', 4);
+  appendFileSync(f.transcriptPath, '{"type":"USER_INPUT","source":"USER_EXPLICIT",');
+  assert.deepEqual(JSON.parse(turn()), { injectSteps: [{ systemMessage: { systemMessage: rules } }] });
+  assert.equal(turn({ invocationNum: 1 }), allowOther);
+  assert.equal(f.invoke('pre-tool', agy(), { agyHost: true }), allowAgy);
+});
+
+test('early delivery recognizes the skill name and resolved managed scopes', t => {
+  const f = sandbox(t);
+  const skills = join(f.workspace, 'skills');
+  const managed = 'skills/工程/agent-easy/工具.md';
+  const report = 'reports/agent-easy/summary.txt';
+  write(join(f.workspace, dirname(managed), 'SKILL.md'), '# Skill\n');
+  write(join(f.workspace, managed), '# Tools\n');
+  write(join(f.workspace, report), '# Report\n');
+  write(join(f.workspace, 'ordinary', 'plugins', 'agent-easy'), '# Not a directory\n');
+  mkdirSync(join(f.workspace, 'plugins', 'agent-easy'), { recursive: true });
+  const cases = [
+    ['维护 roles.md', false],
+    ['更新配置 package.json', false],
+    ['Inspect https://example.invalid/SKILL.md', false],
+    ['Inspect https://example.invalid/plugins/agent-easy/', false],
+    ['@https://example.invalid/SKILL.md', false],
+    ['修改https://example.invalid/SKILL.md', false],
+    ['修改' + report, false],
+    ['@' + report, false],
+    ['介绍一下 ' + name, false],
+    ['介绍 agent-easy-extra', false],
+    ['请使用agent-easy', true],
+    ['Review plugins/agent-easy/', true],
+    ['Review absent/plugins/agent-easy/', false],
+    ['Review ordinary/plugins/agent-easy', false],
+    ['Review (plugins\\agent-easy\\)', true],
+    ['Review `' + name + '`', true, skills],
+    ['Review ' + name, false, skills],
+    ['Review `missing-skill`', false, skills],
+    ['Edit the skill at ' + skillPath, true],
+    ['@' + managed, true],
+    ['修改' + managed, true],
+    ['请查看@' + managed, true],
+    ['工作范围 ' + notes + '#L1-L2', true],
+    ['Update notes.md', false],
+  ];
+  for (const [index, [prompt, expected, workspace = f.workspace]] of cases.entries()) {
+    f.userInput(prompt, index + 1);
+    const result = f.invoke('turn', f.turn({ trajectoryId: 'turn-' + index, workspace }), { agyHost: true });
+    assert.equal(Boolean(JSON.parse(result).injectSteps), expected, prompt);
+  }
+});
+
+test('Codex and Claude Code receive UserPromptSubmit additionalContext before writing', t => {
+  const f = sandbox(t);
+  const report = 'reports/agent-easy/summary.txt';
+  write(join(f.workspace, report), 'Ordinary report.\n');
+  const calls = [
+    native(f, 'Edit', { file_path: notes }, { session_id: 'claude-session' }),
+    patch(f, ['*** Update File: ' + notes], { session_id: 'codex-session' }),
+  ];
+  for (const [index, { session_id }] of calls.entries()) {
+    const turn = { hook_event_name: 'UserPromptSubmit', cwd: f.workspace, session_id };
+    assert.equal(f.invoke('turn', { ...turn, prompt: '维护 roles.md' }), allowOther);
+    for (const path of [report, report.replaceAll('/', '\\')]) {
+      assert.equal(f.invoke('turn', { ...turn, prompt: 'Update ' + path }), allowOther, path);
+    }
+    const named = { ...turn, prompt: ['Use (agent-easy)', 'Use "agent-easy"'][index] };
+    assert.deepEqual(JSON.parse(f.invoke('turn', named)), {
+      hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: rules },
+    });
+    assert.equal(f.invoke('turn', named), allowOther);
+  }
+  for (const payload of calls) assert.equal(f.invoke('pre-tool', payload), allowOther);
+});
+
+test('all three hosts deliver early for new managed paths with adjoining Chinese verbs', t => {
+  const f = sandbox(t);
+  const managed = 'skills/工程/agent-easy/review-unwritten-fixture.md';
+  const ordinary = 'reports/agent-easy/review-unwritten-fixture.md';
+  const shadow = 'skills/工程/agent-easy/literal-priority.md';
+  const skills = join(f.workspace, 'skills');
+  const managedFromSkills = '工程/agent-easy/review-unwritten-fixture.md';
+  const ordinaryFromSkills = '工程/review-unwritten-report.md';
+  write(join(f.workspace, dirname(managed), 'SKILL.md'), '# Skill\n');
+  mkdirSync(join(f.workspace, dirname(ordinary)), { recursive: true });
+  write(join(f.workspace, shadow), '# Managed file\n');
+  write(join(f.workspace, '新增' + shadow), '# Ordinary literal path\n');
+  write(join(f.workspace, '请审查@' + shadow), '# Ordinary literal reference\n');
+  const cases = [
+    ['新增' + managed, true],
+    ['请审查' + managed, true],
+    ['请创建@' + managed, true],
+    ['新增 ' + managed, true],
+    ['@' + managed, true],
+    ['新增SKILL.md', true],
+    ['新增 SKILL.md', true],
+    ['@SKILL.md', true],
+    ['新增AGENTS.md', true],
+    ['新增 AGENTS.md', true],
+    ['@AGENTS.md', true],
+    ['新增review-unwritten-report.md', false],
+    ['新增' + ordinary, false],
+    ['请创建@' + ordinary, false],
+    ['新增 ' + ordinary, false],
+    ['@' + ordinary, false],
+    ['新增https://example.invalid/' + managed, false],
+    ['请创建@https://example.invalid/' + managed, false],
+    ['新增' + shadow, false],
+    ['请审查@' + shadow, false],
+    ['@' + managedFromSkills, true, skills],
+    [managedFromSkills, true, skills],
+    ['./' + managedFromSkills, true, skills],
+    ['审查' + managedFromSkills, true, skills],
+    ['写入' + managedFromSkills, true, skills],
+    ['写入 ' + managedFromSkills, true, skills],
+    ['写入@' + managedFromSkills, true, skills],
+    ['查看' + managedFromSkills, true, skills],
+    ['请查看@' + managedFromSkills, true, skills],
+    ['@' + ordinaryFromSkills, false, skills],
+    [ordinaryFromSkills, false, skills],
+    ['./' + ordinaryFromSkills, false, skills],
+    ['查看' + ordinaryFromSkills, false, skills],
+    ['写入' + ordinaryFromSkills, false, skills],
+    ['查看https://example.invalid/' + managedFromSkills, false, skills],
+    ['@https://example.invalid/' + managedFromSkills, false, skills],
+  ];
+  for (const host of ['codex', 'claude', 'agy']) {
+    const agyHost = host === 'agy';
+    const delivered = agyHost ? { injectSteps: [{ systemMessage: { systemMessage: rules } }] }
+      : { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: rules } };
+    for (const [index, [prompt, managedPath, cwd = f.workspace]] of cases.entries()) {
+      const session = host + '-new-path-' + index;
+      if (agyHost) f.userInput(prompt, index + 1);
+      const payload = agyHost ? f.turn({ trajectoryId: session, workspace: cwd })
+        : { hook_event_name: 'UserPromptSubmit', cwd, session_id: session, prompt };
+      const result = JSON.parse(f.invoke('turn', payload, { agyHost }));
+      assert.deepEqual(result, managedPath ? delivered : {}, host + ' ' + prompt);
+    }
+  }
+  assert.equal(existsSync(join(f.workspace, managed)), false);
+  assert.equal(existsSync(join(f.workspace, 'SKILL.md')), false);
+  assert.equal(existsSync(join(f.workspace, 'AGENTS.md')), false);
+  assert.equal(existsSync(join(f.workspace, ordinary)), false);
+  assert.equal(existsSync(join(skills, ordinaryFromSkills)), false);
+});
+
+test('Antigravity reads a 150 KB payload and uses the cached physical workspace', t => {
   const f = sandbox(t);
   for (const verbatim of windows ? [false, true] : [false]) {
     const payload = '{"toolCall":{"name":"view_file","args":{"padding":"' + 'x'.repeat(150_000) + '"}}}';
-    const result = f.invoke('pre-tool', payload, { agyHost: true, verbatim });
     assert.equal(Buffer.byteLength(payload), 150_055);
-    assert.equal(result.stdout, allowAgy);
-    t.diagnostic(`Antigravity ${Buffer.byteLength(payload)} bytes, verbatim=${verbatim}, ${result.elapsedMs.toFixed(1)} ms`);
+    assert.equal(f.invoke('pre-tool', payload, { agyHost: true, verbatim }), allowAgy);
   }
-  assert.equal(f.invoke('pre-tool', '{bad input', { agyHost: true }).stdout, allowAgy);
-
-  const trajectoryId = 'sample-trajectory';
-  const transcriptPath = join(f.home, 'transcript.jsonl');
-  const log = sessionPath(f.cache, trajectoryId) + '.jsonl';
-  const turn = { hookEventName: 'PreInvocation', trajectoryId, invocationNum: 0, workspace: f.workspace, transcriptPath };
-  const userInput = {
-    type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2024-01-01T00:00:00.000Z', step_index: 1,
-  };
-  const existing = JSON.stringify({ turnStartMs: 1, lastWorkspace: f.workspaces });
-  const badTail = '{unfinished';
-  write(log, existing + '\n' + badTail);
-  write(transcriptPath, JSON.stringify(userInput));
-  assert.equal(f.invoke('turn', turn, { agyHost: true }).stdout, allowOther);
-
-  const appended = readFileSync(log, 'utf8');
-  const [first, second, third, end] = appended.split('\n');
-  assert.deepEqual([first, second, end], [existing, badTail, '']);
-  assert.equal(JSON.parse(third).lastWorkspace, f.workspace);
-  assert.equal(f.invoke('turn', { ...turn, invocationNum: 1 }, { agyHost: true }).stdout, allowOther);
-  assert.equal(readFileSync(log, 'utf8'), appended);
-  assert.match(denied(agyEdit(f, trajectoryId, notes), true), /五栏/);
-  sheet(f.workspace, 'current', [notes]);
-  assert.equal(agyEdit(f, trajectoryId, notes), allowAgy);
-
-  appendFileSync(transcriptPath, '\n' + JSON.stringify({ ...userInput, created_at: '2024-01-01T00:01:00.000Z', step_index: 2 }));
-  assert.equal(f.invoke('turn', { ...turn, invocationNum: 2 }, { agyHost: true }).stdout, allowOther);
-  const latest = readFileSync(log, 'utf8');
-  assert.ok(latest.startsWith(appended + '\n'));
-  assert.equal(JSON.parse(latest.split('\n').at(-2)).agyTurn, '2024-01-01T00:01:00.000Z/2');
+  assert.equal(f.invoke('pre-tool', '{bad input', { agyHost: true }), allowAgy);
+  const id = 'previous';
+  const digest = createHash('sha256').update(id).digest('hex').slice(0, 32);
+  write(join(f.cache, 'agent-easy-turns.json'), JSON.stringify({ [id]: { lastWorkspace: f.workspace, turnStartMs: 1 } }));
+  write(join(f.cache, 'agent-easy', 'sessions', digest + '.jsonl'), '{bad tail');
+  const edit = () => f.invoke('pre-tool', agy(notes, { trajectoryId: id }), { agyHost: true });
+  assertRead(f, request(edit(), f.agyRunner, true));
+  assert.equal(edit(), allowAgy);
 });
 
-test('Antigravity merges existing JSONL, bad rows and both legacy caches', t => {
+test('managed writes without an ID or with timed out input deny while shell remains available', async t => {
   const f = sandbox(t);
-  const id = 'sample-cache';
-  const log = sessionPath(f.cache, id);
-  const legacy = join(f.cache, 'agent-easy-turns.json');
-  const outside = join(f.workspaces, 'outside');
-  skill(outside);
-  const mainSheet = 'workspace';
-  const record = lastWorkspace => JSON.stringify({ lastWorkspace, turnStartMs: 10, updatedAt: 10 });
-  write(legacy, JSON.stringify({ [id]: JSON.parse(record(f.workspace)) }));
-  assert.match(denied(agyEdit(f, id, notes), true), /五栏/);
-  const path = sheet(f.workspace, mainSheet, [notes]);
-  assert.equal(agyEdit(f, id, notes), allowAgy);
-  write(log + '.json', JSON.stringify({ lastWorkspace: outside, turnStartMs: 11 }));
-  assert.match(denied(agyEdit(f, id, notes), true), /五栏/);
-  sheet(outside, 'outside', [notes]);
-  assert.equal(agyEdit(f, id, notes), allowAgy);
-  unlinkSync(path);
-  const latest = JSON.stringify({ lastWorkspace: f.workspace, turnStartMs: 12 });
-  write(log + '.jsonl', record(outside) + '\n{bad:' + 'x'.repeat(256 * 1024) + '\n' + latest + '\n{truncated');
-  assert.match(denied(agyEdit(f, id, notes), true), /五栏/);
-  sheet(f.workspace, mainSheet, [notes]);
-  assert.equal(agyEdit(f, id, notes), allowAgy);
+  for (const session_id of [undefined, '', 'default', ' ']) {
+    const output = f.invoke('pre-tool', native(f, 'Edit', { file_path: notes }, { session_id }));
+    assert.doesNotMatch(denied(output), /--read-rules/);
+  }
+  assert.doesNotMatch(denied(f.invoke('pre-tool', agy(join(f.workspace, notes), { trajectoryId: undefined }),
+    { agyHost: true }), true), /--read-rules/);
+  assert.equal(existsSync(f.cache), false);
+  const pendingPatch = JSON.stringify(native(f, 'apply_patch', {})).slice(0, -2) + '"command":';
+  const [timedWrite, timedShell, timedPatch] = await Promise.all([
+    f.invokeAsync('pre-tool', native(f), { leaveInputOpen: true }),
+    f.invokeAsync('pre-tool', native(f, 'Bash', { command: 'node --version' }), { leaveInputOpen: true }),
+    f.invokeAsync('pre-tool', pendingPatch, { leaveInputOpen: true }),
+  ]);
+  assertRead(f, request(timedWrite, f.nativeRunner));
+  assert.equal(timedShell, allowOther);
+  const retry = /输入未接收完整，请重新发起写入/;
+  assert.match(denied(timedPatch), retry);
+  assert.match(denied(f.invoke('pre-tool', pendingPatch)), retry);
+  const incompleteAgy = JSON.stringify(agy()).split('"args"')[0] + '"args":';
+  assert.match(denied(f.invoke('pre-tool', incompleteAgy, { agyHost: true }), true), retry);
+  assert.equal(f.invoke('pre-tool', JSON.stringify(native(f, 'Read')).split('"tool_input"')[0]), allowOther);
+  const batch = path => patch(f, ['*** Update File: ' + path, '*** Update File: unfinished']);
+  const truncatedBatch = path => JSON.stringify(batch(path)).split('unfinished')[0] + 'un';
+  assert.match(denied(f.invoke('pre-tool', truncatedBatch('README.md'))), retry);
+  request(f.invoke('pre-tool', truncatedBatch(notes)), f.nativeRunner);
+  const incomplete = JSON.stringify(native(f, 'Edit', { file_path: notes, new_string: 'unfinished' }));
+  request(f.invoke('pre-tool', incomplete.slice(0, incomplete.indexOf('unfinished') + 3)), f.nativeRunner);
+  assert.equal(f.invoke('pre-tool', native(f)), allowOther);
 });
 
-test('a Junction-mounted skill in a sibling worktree uses the main worktree sheet', t => {
+test('a failed stdout write releases the early claim without recording a read', async t => {
   const f = sandbox(t);
+  const readOnlyOutput = join(f.home, 'read-only-output.txt');
+  write(readOnlyOutput, '');
+  for (const mode of ['read-only-file', 'broken-pipe']) {
+    const session_id = 'failed-' + mode;
+    const turn = { hook_event_name: 'UserPromptSubmit', cwd: f.workspace, session_id, prompt: 'Use agent-easy' };
+    const { args, input, options } = f.invocation('turn', turn);
+    if (mode === 'read-only-file') {
+      const fd = openSync(readOnlyOutput, 'r');
+      try {
+        const result = spawnSync(process.execPath, args, { ...options, input, stdio: ['pipe', fd, 'pipe'] });
+        assert.ifError(result.error);
+        assert.equal(result.status, 1, result.stderr);
+        assert.equal(readFileSync(readOnlyOutput, 'utf8'), '');
+      } finally {
+        closeSync(fd);
+      }
+    } else {
+      const child = spawn(process.execPath, args, options);
+      child.stdout.destroy();
+      child.stdin.end(input);
+      assert.deepEqual(await once(child, 'close'), [1, null]);
+    }
+    const edit = () => f.invoke('pre-tool', native(f, 'Edit', { file_path: notes }, { session_id }));
+    request(edit(), f.nativeRunner);
+    assert.deepEqual(JSON.parse(f.invoke('turn', turn)), {
+      hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: rules },
+    });
+    assert.equal(edit(), allowOther);
+  }
+});
+
+test('parallel cold writes both deny and parallel Antigravity turns inject once', async t => {
+  const f = sandbox(t);
+  const writes = await Promise.all([f.invokeAsync('pre-tool', native(f)), f.invokeAsync('pre-tool', native(f))]);
+  const commands = writes.map(output => request(output, f.nativeRunner));
+  assert.notEqual(...commands);
+  assertRead(f, commands[0]);
+  assert.equal(f.invoke('pre-tool', native(f)), allowOther);
+
+  f.userInput('改 ' + notes);
+  const options = { agyHost: true };
+  const turns = await Promise.all([f.invokeAsync('turn', f.turn(), options), f.invokeAsync('turn', f.turn(), options)]);
+  assert.equal(turns.filter(output => output === allowOther).length, 1);
+  assert.equal(turns.filter(output => JSON.parse(output).injectSteps?.[0].systemMessage.systemMessage === rules).length, 1);
+  assert.equal(f.invoke('pre-tool', agy(), options), allowAgy);
+});
+
+test('Codex checks each add, update, delete and move path', t => {
+  const f = sandbox(t);
+  const changes = [
+    '*** Add File: ' + skillPath + '/new.md',
+    '*** Update File: ' + notes,
+    '*** Delete File: ' + notes,
+    '*** Move to: ' + skillPath + '/relocated.md',
+  ];
+  for (const [index, change] of changes.entries()) {
+    const payload = patch(f, [change], { session_id: 'patch-' + index });
+    const edit = () => f.invoke('pre-tool', payload);
+    assertRead(f, request(edit(), f.nativeRunner));
+    assert.equal(edit(), allowOther);
+  }
+});
+
+test('prompt files, agent definitions and a new skill manifest remain managed', t => {
+  const f = sandbox(t);
+  const targets = ['AGENTS.md', 'Claude.md', 'subdir/GEMINI.md', '.agents/agents/reviewer.md', 'skills/new-skill/SKILL.md'];
+  for (const [index, file_path] of targets.entries()) {
+    const payload = native(f, 'Write', { file_path }, { session_id: 'managed-' + index });
+    request(f.invoke('pre-tool', payload), f.nativeRunner);
+  }
+});
+
+function addSiblingWorktree(f) {
   git(f.workspace, 'init', '--quiet', '--template=');
   git(f.workspace, 'add', '--', 'skills');
   git(f.workspace, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
     '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Fixture');
   const sibling = join(f.workspaces, 'sibling');
   git(f.workspace, 'worktree', 'add', '--quiet', '--detach', sibling, 'HEAD');
+  return sibling;
+}
 
-  const mount = join(f.workspaces, 'document-export-mount');
+test('absolute package references register only the destination physical workspace', t => {
+  const f = sandbox(t);
+  git(f.workspace, 'init', '--quiet', '--template=');
+  const delivered = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: rules } };
+  for (const name of ['destination', 'destination with spaces']) {
+    const destination = join(f.workspaces, name);
+    const packagePath = join(destination, 'plugins', 'agent-easy');
+    mkdirSync(packagePath, { recursive: true });
+    git(destination, 'init', '--quiet', '--template=');
+    write(join(destination, skillPath, 'SKILL.md'), '# Skill\n');
+    write(join(destination, notes), '# Notes\n');
+    const reference = name.includes(' ') ? '"' + packagePath + '"' : packagePath;
+    for (const [index, prefix] of ['请审查@', '请审查 @'].entries()) {
+      const session_id = name + '-' + index;
+      const turn = { hook_event_name: 'UserPromptSubmit', session_id, cwd: f.workspace, prompt: prefix + reference };
+      assert.deepEqual(JSON.parse(f.invoke('turn', turn)), delivered, turn.prompt);
+      const selected = native(f, 'Edit', { file_path: join(destination, notes) }, { session_id });
+      assert.equal(f.invoke('pre-tool', selected), allowOther, turn.prompt);
+      const caller = native(f, 'Edit', { file_path: notes }, { session_id });
+      request(f.invoke('pre-tool', caller), f.nativeRunner);
+    }
+  }
+});
+
+test('overlapping turns register only scopes they claim and skip an occupied first scope', t => {
+  const f = sandbox(t);
+  const workspaces = [f.workspace, addSiblingWorktree(f)];
+  const version = createHash('sha256').update(rules).digest('hex');
+  const receiptRoot = join(f.cache, 'agent-easy', 'rule-reads');
+  const pathKey = path => {
+    const physical = realpathSync.native(path).replaceAll('\\', '/');
+    return windows ? physical.toLowerCase() : physical;
+  };
+  const delivered = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: rules } };
+  for (const occupied of [0, 1]) {
+    const session_id = 'overlap-' + occupied;
+    const scopes = workspaces.map(workspace => {
+      const key = createHash('sha256').update(JSON.stringify([['native', session_id], pathKey(workspace), version])).digest('hex');
+      return { workspace, key };
+    }).sort((a, b) => a.key.localeCompare(b.key));
+    const pending = scopes[occupied];
+    const available = scopes[1 - occupied];
+    mkdirSync(join(receiptRoot, pending.key, 'early'), { recursive: true });
+    const turn = (...targets) => f.invoke('turn', {
+      hook_event_name: 'UserPromptSubmit', session_id, cwd: f.workspace,
+      prompt: targets.map(workspace => '"' + join(workspace, notes) + '"').join(' '),
+    });
+    const edit = cwd => f.invoke('pre-tool', native(f, 'Edit', { file_path: notes }, { session_id, cwd }));
+    assert.deepEqual(JSON.parse(turn(...workspaces)), delivered);
+    assert.equal(edit(available.workspace), allowOther);
+    request(edit(pending.workspace), f.nativeRunner);
+    assert.equal(turn(pending.workspace), allowOther);
+    assert.equal(turn(...workspaces), allowOther);
+  }
+});
+
+test('Junction aliases share reads with their physical worktree and Windows casing', t => {
+  const f = sandbox(t);
+  const sibling = addSiblingWorktree(f);
+  const mount = join(f.workspaces, 'document-mount');
   symlinkSync(join(sibling, skillPath), mount, windows ? 'junction' : 'dir');
-  const mountedNotes = join(mount, 'notes.md');
   try {
-    const writeNotes = () => f.invoke('pre-tool', {
-      hook_event_name: 'PreToolUse', session_id: 'sample-session', cwd: sibling, tool_name: 'Edit',
-      tool_input: { file_path: mountedNotes },
-    }).stdout;
-    sheet(f.workspace, 'main', [skillPath + '/other.md']);
-    assert.match(denied(writeNotes()), /未覆盖目标路径/);
-    sheet(f.workspace, 'main', [notes]);
-    assert.equal(writeNotes(), allowOther);
+    assertRead(f, request(f.invoke('pre-tool', native(f)), f.nativeRunner));
+    const aliasWrite = native(f, 'Edit', { file_path: join(mount, 'notes.md') }, { cwd: sibling });
+    assertRead(f, request(f.invoke('pre-tool', aliasWrite), f.nativeRunner));
+    const spelling = windows ? sibling.toUpperCase().replace(/^[A-Z]:/, drive => drive.toLowerCase()) : sibling;
+    const sameTree = native(f, 'Edit', { file_path: windows ? notes.toUpperCase() : notes }, { cwd: spelling });
+    assert.equal(f.invoke('pre-tool', sameTree), allowOther);
+    assert.equal(f.invoke('pre-tool', aliasWrite), allowOther);
+
+    const move = patch(f, ['*** Update File: ' + notes, '*** Move to: ' + join(sibling, notes)], { session_id: 'move-session' });
+    assertRead(f, request(f.invoke('pre-tool', move), f.nativeRunner));
+    assert.equal(f.invoke('pre-tool', move), allowOther);
   } finally {
     unlinkSync(mount);
   }
 });
 
-test('skill shorthand needs a unique matching name', t => {
+test('unissued, expired and malformed keys fail and a valid key registers only its original session', t => {
   const f = sandbox(t);
-  const otherSkill = 'skills/backup-export';
-  skill(f.workspace, otherSkill, 'document-export');
-  sheet(f.workspace, 'shorthand', ['document-export/notes.md']);
-  assert.match(denied(preTool(f, 'Edit', { file_path: notes })), /未覆盖目标路径/);
-  skill(f.workspace, otherSkill, 'backup-export');
-  assert.equal(preTool(f, 'Edit', { file_path: notes }), allowOther);
-});
-
-test('only all real archives expire a sheet, and another valid sheet still authorizes the write', t => {
-  const f = sandbox(t);
-  const feedback = join(f.home, '.agents', 'feedback');
-  const archived = join(feedback, '.done', target);
-  const pending = join(feedback, target, firstId + '.md');
-  const firstArchive = join(archived, firstId + '.md');
-  const secondArchive = join(archived, secondId + '.md');
-  const receipt = join(archived, firstId + '.receipt.json');
-  const firstBody = 'The heading is missing in the export.\n';
-  const secondBody = 'The preview omits the final page.\n';
-  const proof = '{"proof":"wontfix: superseded by the new export format"}\n';
-  const linkedSheet = sheet(f.workspace, 'linked', [notes], [
-    '关联反馈：' + target + '/' + firstId + '， ' + target + '/' + secondId,
-    '归属会话：sample-session',
-  ]);
-  const sheetBody = readFileSync(linkedSheet, 'utf8');
-  const edit = () => preTool(f, 'Edit', { file_path: notes });
-
-  write(pending, firstBody);
-  write(receipt, proof);
-  assert.equal(edit(), allowOther);
-  renameSync(pending, firstArchive);
-  assert.equal(edit(), allowOther);
-  write(secondArchive, secondBody);
-  assert.match(denied(edit()), /五栏/);
-  assert.match(denied(codexPatch(f, ['*** Update File: ' + notes])), /五栏/);
-  assert.match(denied(agyEdit(f, 'sample-trajectory', join(f.workspace, notes)), true), /五栏/);
-
-  sheet(f.workspace, 'next', [skillPath + '/other.md']);
-  assert.match(denied(edit()), /未覆盖目标路径/);
-  sheet(f.workspace, 'next', [notes]);
-  assert.equal(edit(), allowOther);
-  assert.equal(codexPatch(f, ['*** Update File: ' + notes]), allowOther);
-  assert.equal(agyEdit(f, 'sample-trajectory', join(f.workspace, notes)), allowAgy);
-
-  assert.equal(readFileSync(linkedSheet, 'utf8'), sheetBody);
-  assert.deepEqual(readdirSync(archived).sort(), [firstId + '.md', firstId + '.receipt.json', secondId + '.md']);
-  for (const [path, body] of [[firstArchive, firstBody], [secondArchive, secondBody], [receipt, proof]]) {
-    assert.equal(readFileSync(path, 'utf8'), body);
+  const command = request(f.invoke('pre-tool', native(f)), f.nativeRunner);
+  const key = command.split(' ').at(-1);
+  const prefix = command.slice(0, -key.length);
+  for (const suffix of ['0'.repeat(64), key + ' extra', 'bad&token', '../' + key]) {
+    assertRejected(f, prefix + suffix);
   }
-  assert.deepEqual(readdirSync(join(feedback, target)), []);
-  assert.equal(existsSync(f.cache), false);
+  const folder = join(f.cache, 'agent-easy', 'rule-requests');
+  assert.deepEqual(readdirSync(folder), [key]);
+  const state = join(folder, key);
+  const record = JSON.parse(readFileSync(state, 'utf8'));
+  write(state, JSON.stringify({ ...record, session: ['native', 'different-session'] }));
+  assertRejected(f, command);
+  const agedRunner = join(f.home, 'hooks', 'aged-runner.mjs');
+  write(agedRunner, 'const now = Date.now;\nDate.now = () => now() - 3600_000;\n' + readFileSync(f.nativeRunner, 'utf8'));
+  const expired = request(f.invoke('pre-tool', native(f), { runner: agedRunner }), agedRunner);
+  assertRejected(f, expired.replace(agedRunner, f.nativeRunner));
+  assertRead(f, request(f.invoke('pre-tool', native(f)), f.nativeRunner));
+  request(f.invoke('pre-tool', native(f, 'Edit', { file_path: notes }, { session_id: 'different-session' })), f.nativeRunner);
 });
 
-test('the feedback root override ignores the default box and excludes linked archive directories', t => {
+test('installed runners use their own safe command and updated rules require reading again', t => {
   const f = sandbox(t);
-  const feedback = join(f.home, '.agents', 'feedback');
-  const fixtureArchive = join(feedback, '.done', target);
-  const override = join(f.home, 'feedback-override');
-  f.env.AGENT_FEEDBACK_DIR = ' ' + override + ' ';
-  write(join(fixtureArchive, firstId + '.md'), 'Archived feedback\n');
-  sheet(f.workspace, 'linked', [notes], ['关联反馈: ' + target + '/' + firstId]);
-  const edit = () => preTool(f, 'Edit', { file_path: notes });
-  assert.equal(edit(), allowOther);
-
-  const linkedArchive = join(override, '.done', target);
-  mkdirSync(dirname(linkedArchive), { recursive: true });
-  symlinkSync(fixtureArchive, linkedArchive, windows ? 'junction' : 'dir');
-  try {
-    assert.equal(edit(), allowOther);
-  } finally {
-    unlinkSync(linkedArchive);
+  function runtime(version, content) {
+    const root = join(f.home, '.agents', 'agent-easy', 'version-' + version);
+    const skill = join(root, 'skills', 'agent-easy');
+    const runner = join(root, 'hooks', 'guard-runner.mjs');
+    const config = join(root, 'install-feedback.json');
+    const rule = join(skill, ruleName);
+    const readCommand = process.execPath + ' ' + runner;
+    write(join(skill, 'scripts', 'guard.mjs'), readFileSync(guardFile));
+    write(rule, '---\nname: fixture\n---\n' + content);
+    write(runner, readFileSync(runnerFile));
+    write(config, JSON.stringify({ home: f.home, readCommand }));
+    return { runner, config, rule, readCommand, script: join(skill, 'scripts', 'guard.mjs') };
   }
-  write(join(linkedArchive, firstId + '.md'), 'Archived feedback\n');
-  assert.match(denied(edit()), /五栏/);
-});
-
-test('feedback and ownership metadata cannot contribute a path or a skill name', t => {
-  const f = sandbox(t);
-  const edit = () => preTool(f, 'Edit', { file_path: notes });
-  sheet(f.workspace, 'metadata', [], ['  归属会话: `' + notes + '`']);
-  assert.match(denied(edit()), /未覆盖目标路径/);
-  sheet(f.workspace, 'metadata', ['notes.md'], ['\t关联反馈: ' + target + '/' + firstId]);
-  assert.match(denied(edit()), /未覆盖目标路径/);
-  sheet(f.workspace, 'metadata', ['notes.md'], ['归属会话：' + target]);
-  assert.match(denied(edit()), /未覆盖目标路径/);
-  sheet(f.workspace, 'metadata', ['notes.md', target], ['关联反馈：example/' + firstId]);
-  assert.equal(edit(), allowOther);
-});
-
-test('invalid feedback metadata gives a repair message and leaves a second valid sheet usable', t => {
-  const f = sandbox(t);
-  const edit = () => preTool(f, 'Edit', { file_path: notes });
-  sheet(f.workspace, 'invalid', [notes], ['关联反馈：' + target + '/a1b2']);
-  const expected = 'DENY [agent-easy]: 五栏变更单的关联反馈格式无效。请在 .work/changes/ 修正为规范目标/完整单号，多条用逗号分隔。';
-  assert.equal(denied(edit()), expected);
-  sheet(f.workspace, 'invalid', [notes], [
-    '关联反馈：' + target + '/' + firstId,
-    '关联反馈: ' + target + '/' + secondId,
-  ]);
-  assert.equal(denied(edit()), expected);
-  sheet(f.workspace, 'valid', [notes]);
-  assert.equal(edit(), allowOther);
-});
-
-test('G1 rejects feedback targets reserved by the core and retains a valid authorization', t => {
-  const f = sandbox(t);
-  const edit = () => preTool(f, 'Edit', { file_path: notes });
-  for (const name of ['guide.', 'NUL', 'LPT¹.txt', '.guide', 'guide..preview']) {
-    sheet(f.workspace, 'invalid', [notes], ['关联反馈：' + name + '/' + firstId]);
-    assert.match(denied(edit()), /关联反馈格式无效/, name);
+  const a = runtime('a', rules);
+  const updated = rules + '\nUpdated fixture rule.\n';
+  const b = runtime('b', updated);
+  const invoke = runner => f.invoke('pre-tool', native(f), { runner });
+  const mounted = join(f.home, 'hooks', 'mounted-runner.mjs');
+  write(mounted, 'await import(' + JSON.stringify(pathToFileURL(a.script).href) + ');\n');
+  const first = request(invoke(mounted), a.runner);
+  assertRejected(f, first.replace(a.runner, b.runner));
+  assertRead(f, first);
+  assert.equal(invoke(a.runner), allowOther);
+  write(a.rule, '---\nname: changed-frontmatter\n---\n' + rules);
+  assert.equal(invoke(a.runner), allowOther);
+  const second = request(invoke(b.runner), b.runner);
+  write(b.rule, rules + '\nAnother fixture rule.\n');
+  assertRejected(f, second);
+  assertRead(f, request(invoke(b.runner), b.runner), rules + '\nAnother fixture rule.\n');
+  write(b.rule, updated);
+  for (const readCommand of [b.readCommand + ' --extra', b.readCommand + '\n', b.readCommand + '&other', 'node relative.mjs']) {
+    write(b.config, JSON.stringify({ home: f.home, readCommand }));
+    assert.doesNotMatch(denied(invoke(b.runner)), /--read-rules|other/);
   }
-  sheet(f.workspace, 'legacy', [notes]);
-  assert.equal(edit(), allowOther);
-});
-
-test('G1 checks Unicode canonical names and both alias sources across the three hosts', t => {
-  const f = sandbox(t);
-  const feedback = join(f.home, 'feedback-override');
-  f.env.AGENT_FEEDBACK_DIR = feedback;
-  const canonical = '文档导出';
-  const registryAlias = 'export-preview';
-  const installedAlias = 'export-legacy';
-  write(join(feedback, 'targets.json'), JSON.stringify({ [canonical]: { aliases: [registryAlias] } }));
-  write(join(f.home, '.agents', 'agent-easy', 'private-target-aliases.json'),
-    JSON.stringify({ [canonical]: [installedAlias] }));
-  const methods = [
-    [() => preTool(f, 'Edit', { file_path: notes }), false, allowOther],
-    [() => codexPatch(f, ['*** Update File: ' + notes]), false, allowOther],
-    [() => agyEdit(f, 'sample-trajectory', join(f.workspace, notes)), true, allowAgy],
-  ];
-  const linked = sheet(f.workspace, 'linked', [notes], ['关联反馈：' + canonical + '/' + firstId]);
-  for (const [edit, , allow] of methods) assert.equal(edit(), allow);
-
-  write(join(feedback, '.done', canonical, firstId + '.md'), 'Archived feedback\n');
-  for (const [edit, agy] of methods) assert.match(denied(edit(), agy), /五栏/);
-
-  for (const alias of [registryAlias.toUpperCase(), installedAlias]) {
-    sheet(f.workspace, 'linked', [notes], ['关联反馈：' + alias + '/' + firstId]);
-    for (const [edit, agy] of methods) assert.match(denied(edit(), agy), /关联反馈格式无效/, alias);
-  }
-  sheet(f.workspace, 'expired', [notes], ['关联反馈：' + canonical + '/' + firstId]);
-  sheet(f.workspace, 'valid', [notes], ['关联反馈：' + canonical + '/' + secondId]);
-  for (const [edit, , allow] of methods) assert.equal(edit(), allow);
-  assert.equal(readFileSync(linked, 'utf8').split('\n')[0], '关联反馈：' + installedAlias + '/' + firstId);
-});
-
-test('G1 isolates malformed alias configuration from the next valid sheet', t => {
-  const f = sandbox(t);
-  const map = join(f.home, '.agents', 'feedback', 'targets.json');
-  const edit = () => preTool(f, 'Edit', { file_path: notes });
-  write(map, '{malformed');
-  sheet(f.workspace, 'linked', [notes], ['关联反馈：' + target + '/' + firstId]);
-  assert.match(denied(edit()), /关联反馈格式无效/);
-  sheet(f.workspace, 'legacy', [notes]);
-  assert.equal(edit(), allowOther);
-  assert.equal(readFileSync(map, 'utf8'), '{malformed');
-});
-
-test('a versioned installed guard uses the aliases from its own runtime', t => {
-  const f = sandbox(t);
-  const version = join(f.home, '.agents', 'agent-easy', 'version-abc123');
-  const scripts = join(version, 'skills', 'agent-easy', 'scripts');
-  for (const name of ['guard.mjs', 'link-contract.mjs']) {
-    write(join(scripts, name), readFileSync(join(skillRoot, 'scripts', name), 'utf8'));
-  }
-  const moduleUrl = pathToFileURL(join(scripts, 'guard.mjs')).href;
-  write(join(f.home, 'hooks', 'guard-runner.mjs'), `await import(${JSON.stringify(moduleUrl)});\n`);
-  write(join(version, 'private-target-aliases.json'), JSON.stringify({ [target]: ['previous-export'] }));
-  const edit = () => preTool(f, 'Edit', { file_path: notes });
-  sheet(f.workspace, 'linked', [notes], ['关联反馈：previous-export/' + firstId]);
-  assert.match(denied(edit()), /关联反馈格式无效/);
-  sheet(f.workspace, 'linked', [notes], ['关联反馈：' + target + '/' + firstId]);
-  assert.equal(edit(), allowOther);
 });

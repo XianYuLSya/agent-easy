@@ -13,14 +13,15 @@ export const MCP_TOOLS = Object.freeze([
     inputSchema: {
       type: 'object',
       additionalProperties: false,
+      dependentRequired: { done: ['proof'] },
       properties: {
         target: { type: 'string', description: TARGET_DESCRIPTION },
         add: { type: 'string', minLength: 1, maxLength: MAX_ADD_LENGTH, description: '问题与改法，须有 target' },
-        done: { type: 'array', minItems: 1, items: { type: 'string' }, description: '反馈单号列表' },
+        done: { type: 'array', minItems: 1, items: { type: 'string' }, description: '反馈单号列表，可用唯一的四位尾号' },
         urgent: { type: 'boolean', description: '仅随 add，用于当前阻断' },
         bind: { type: 'boolean', description: '仅与 target 同传' },
         notify: { type: 'boolean', description: '仅与 target 同传' },
-        proof: { type: 'string', minLength: 1, description: '随 done：已验证提交号，或 duplicate:<单号> <依据> / wontfix:<依据>' },
+        proof: { type: 'string', minLength: 1, description: '随 done 必填：已验证提交号，或 duplicate:<单号> <依据> / wontfix:<依据>' },
         sheet: { type: 'string', description: '可选，随 done：本会话关联变更单仓内路径' },
       },
     },

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -76,6 +77,14 @@ function success(result) {
   return JSON.parse(result.stdout);
 }
 
+function readRulesCommand(reply, expectedPrefix) {
+  const reason = reply.reason ?? reply.hookSpecificOutput?.permissionDecisionReason;
+  const command = reason?.match(/([\p{L}\p{N}_.:/\\~@-]+ [\p{L}\p{N}_.:/\\~@-]+) --read-rules [\w-]+(?=$|[\s`。，；])/u);
+  assert.ok(command, `missing zero-quote read-rules command in ${JSON.stringify(reply)}`);
+  assert.equal(command[1], expectedPrefix);
+  return command[0];
+}
+
 function nativeList(box) {
   return new Promise((resolve, reject) => {
     const child = spawn(codex, ['app-server', '--listen', 'stdio://'], {
@@ -117,8 +126,10 @@ test('three clients, both CLI names, repeat, native trust, retire, rollback and 
   const stop = { hooks: [...unrelatedStop, ...['agent-feedback hook', 'agent-feedback.cmd hook', '& agent-feedback.ps1 hook',
     `node "${legacyStop}"`].map(command => ({ type: 'command', command }))] };
   const configuration = { hooks: { UserPromptSubmit: [original], Stop: [stop] }, keep: true };
+  const agyMcp = '.gemini/config/mcp_config.json';
+  const agyTools = { feedback: { fixture: 'keep' }, other: { eager: true } };
   write(home, '.agents/mcp.json', { 'agent-feedback': { command: 'old' }, other });
-  write(home, '.gemini/config/mcp_config.json', { mcpServers: { other } });
+  write(home, agyMcp, { mcpServers: { 'agent-feedback': { command: 'old', tools: agyTools }, other } });
   write(home, '.gemini/config/skills.json', { entries: [{ path: '~/other-skills' }], inherits: [{ path: '~/parent.json' }] });
   write(home, '.gemini/config/plugins/agent-easy-guard/hooks.json', { adjacent: { Stop: ['keep'] } });
   write(home, '.gemini/config/config.json', { plugins: { 'agent-feedback': true, other: true } });
@@ -127,6 +138,9 @@ test('three clients, both CLI names, repeat, native trust, retire, rollback and 
   write(home, '.claude/settings.json', configuration);
   const codexToml = write(home, '.codex/config.toml', '# keep this comment\n[features]\ncodex_hooks = true\n\n[mcp_servers.other]\ncommand = "unrelated-command"\n');
   write(home, '.codex/hooks.json', { hooks: { UserPromptSubmit: [original], Stop: [stop] } });
+  const unrelated = (await nativeList(box)).hooks.find(entry => entry.command === 'unrelated-hook');
+  assert.ok(unrelated);
+  fs.appendFileSync(codexToml, `\n[hooks.state.${JSON.stringify(unrelated.key)}]\ntrusted_hash = ${JSON.stringify(unrelated.currentHash)}\n`);
   write(home, '.agents/agent-feedback/sentinel', 'old runtime');
   const oldSkill = write(box.root, 'old-skill/SKILL.md', '---\nname: agent-easy\n---\n\nRepository mount\n');
   fs.mkdirSync(path.join(home, '.agents/skills'), { recursive: true });
@@ -170,16 +184,22 @@ test('three clients, both CLI names, repeat, native trust, retire, rollback and 
   assert.equal(fs.realpathSync(path.join(home, '.claude/skills/agent-easy')), fs.realpathSync(path.join(home, runtime, version, 'skills/agent-easy')));
   assert.deepEqual(read(home, '.gemini/config/plugins/agent-feedback/mcp_config.json'), {});
   assert.deepEqual(read(home, '.gemini/config/config.json').plugins, { other: true });
+  const agyFirst = read(home, agyMcp);
+  const firstTools = agyFirst.mcpServers['agent-feedback'].tools;
+  assert.deepEqual(firstTools, { ...agyTools, feedback: { eager: true, ...agyTools.feedback } });
+  firstTools.feedback.eager = false;
+  write(home, agyMcp, agyFirst);
   previousEntry = read(home, '.agents/mcp.json')['agent-feedback'].args[0];
   assert.equal(success(await execute(box)).ls, 'refreshed');
   const latestVersion = read(home, `${state}/active.json`).version;
   assert.notEqual(latestVersion, version);
   assert.equal(fs.existsSync(previousEntry), true);
-  for (const file of ['.agents/mcp.json', '.gemini/config/mcp_config.json', '.claude.json']) {
+  for (const file of ['.agents/mcp.json', agyMcp, '.claude.json']) {
     const config = read(home, file);
     const mcp = config.mcpServers ?? config;
     assert.deepEqual(mcp.other, other);
     assert.equal(mcp['agent-feedback'].args[0], path.join(home, runtime, latestVersion, 'src/mcp-server.mjs'));
+    assert.deepEqual(mcp['agent-feedback'].tools, file === agyMcp ? firstTools : undefined);
   }
   assert.deepEqual(read(home, '.claude/settings.json').hooks.Stop, [stop]);
   assert.deepEqual(read(home, '.gemini/config/plugins/agent-easy-guard/hooks.json').adjacent, { Stop: ['keep'] });
@@ -187,7 +207,18 @@ test('three clients, both CLI names, repeat, native trust, retire, rollback and 
   const own = discovered.filter(entry => entry.command?.includes(`/${latestVersion}/hooks/guard-runner.mjs`));
   assert.equal(own.length, 2);
   assert.ok(own.every(entry => entry.trustStatus === 'trusted' && !/["']/.test(entry.command)));
-  assert.equal(discovered.filter(entry => entry.command === 'unrelated-hook').length, 1);
+  const { readCommand } = read(home, `${runtime}/${latestVersion}/install-feedback.json`);
+  const tokens = readCommand.split(' ');
+  assert.equal(tokens.length, 2);
+  assert.ok(tokens.every(token => path.isAbsolute(token) && /^[\p{L}\p{N}_.:/\\~@-]+$/u.test(token)));
+  assert.equal(fs.realpathSync(tokens[1]), fs.realpathSync(path.join(home, runtime, latestVersion, 'hooks/guard-runner.mjs')));
+  assert.equal(own.find(entry => entry.command === `${readCommand} --event pre-tool`)?.matcher, 'apply_patch');
+  assert.ok(own.some(entry => entry.command === `${readCommand} --event turn`));
+  t.diagnostic('native hooks/list: UserPromptSubmit trusted, PreToolUse trusted (apply_patch)');
+  const claude = read(home, '.claude/settings.json').hooks;
+  assert.equal(claude.PreToolUse[0].matcher, 'Edit|Write|MultiEdit');
+  assert.equal(claude.PreToolUse[0].hooks[0].command, `${readCommand} --event pre-tool`);
+  assert.equal(discovered.find(entry => entry.command === unrelated.command)?.trustStatus, 'trusted');
   for (const handler of original.hooks) assert.equal(discovered.filter(entry => entry.command === handler.command).length, 1);
   assert.match(fs.readFileSync(codexToml, 'utf8'), /# keep this comment[\s\S]*\[mcp_servers.other\]/);
   if (process.platform === 'win32') {
@@ -206,9 +237,18 @@ test('three clients, both CLI names, repeat, native trust, retire, rollback and 
   assert.equal(success(await execute(box, ['--rollback'])).action, 'rollback');
   assert.equal(fs.readFileSync(path.join(home, '.agents/agent-feedback/sentinel'), 'utf8'), 'old runtime');
   assert.deepEqual(read(home, '.claude/settings.json').hooks.Stop, [stop]);
+  const rolledBack = (await nativeList(box)).hooks;
+  for (const { command, matcher } of own) {
+    const restored = rolledBack.find(entry => entry.command === command);
+    assert.equal(restored?.trustStatus, 'trusted');
+    assert.equal(restored.matcher, matcher);
+  }
+  assert.equal(rolledBack.find(entry => entry.command === unrelated.command)?.trustStatus, 'trusted');
   assert.equal(success(await execute(box, ['--uninstall'])).action, 'uninstall');
   assert.deepEqual(read(home, '.claude/settings.json'), configuration);
   assert.deepEqual(read(home, '.claude.json').mcpServers, { other });
+  assert.deepEqual(read(home, agyMcp).mcpServers, { other });
+  assert.equal((await nativeList(box)).hooks.find(entry => entry.command === unrelated.command)?.trustStatus, 'trusted');
   assert.equal(fs.existsSync(hookRoot), false);
   assert.deepEqual(inventory(env.AGENT_FEEDBACK_DIR), feedback);
   assert.equal(hits.length, 4);
@@ -233,22 +273,42 @@ test('installed guard commands allow and deny three client payloads', { skip: !c
   // The guard exempts work under .work/tmp. Probe an unwritten path with a distinct workspace.
   const checkout = process.cwd().split(/[\\/]\.work[\\/]tmp(?=[\\/]|$)/i)[0];
   const destination = path.join(checkout, 'install-hook-fixture', 'SKILL.md');
+  const [trajectoryId, claudeSession, codexSession] = Array.from({ length: 3 }, () => randomUUID());
   const payloads = [
-    [agyCommand, agyDir, { cwd: workspace, trajectoryId: 'fixture', toolCall: { name: 'write_file', args: { Path: destination } } }],
-    [claudeCommand, workspace, { cwd: workspace, tool_name: 'Edit', tool_input: { file_path: destination } }],
-    [codexCommand, workspace, { cwd: workspace, tool_name: 'apply_patch', tool_input: { command: `*** Update File: ${destination}` } }],
+    [agyCommand, agyDir, { cwd: workspace, trajectoryId, toolCall: { name: 'write_file', args: { Path: destination } } }],
+    [claudeCommand, workspace, { cwd: workspace, session_id: claudeSession, tool_name: 'Edit', tool_input: { file_path: destination } }],
+    [codexCommand, workspace, { cwd: workspace, session_id: codexSession, tool_name: 'apply_patch',
+      tool_input: { command: `*** Update File: ${destination}` } }],
   ];
   assert.ok(payloads.every(([command]) => !/["']/.test(command)));
-  const checkHooks = () => Promise.all(payloads.map(([command, cwd, payload], index) => {
+  const invokeHook = ([command, cwd, payload], agy = false) => {
     const [node, ...args] = command.split(' ');
-    return run(node, args, { env, cwd, input: JSON.stringify(payload), windowsVerbatimArguments: index === 0 }).then(success);
-  }));
-  const denied = await checkHooks();
-  assert.equal(denied[0].decision, 'deny');
-  assert.ok(denied.slice(1).every(reply => reply.hookSpecificOutput.permissionDecision === 'deny'));
+    return run(node, args, { env, cwd, input: JSON.stringify(payload), windowsVerbatimArguments: agy }).then(success);
+  };
   write(workspace, '.work/changes/fixture.md', ['改前', '改后', '改动原因', '痛点、阻塞', '期望结果']
     .map(heading => `## ${heading}`).concat(`- \`${destination}\``).join('\n'));
-  assert.deepEqual(await checkHooks(), [{ decision: 'allow' }, {}, {}]);
+
+  const { version } = read(home, `${state}/active.json`);
+  const { readCommand } = read(home, `${runtime}/${version}/install-feedback.json`);
+  assert.equal(typeof readCommand, 'string');
+  const skill = fs.readFileSync(path.join(home, runtime, version, 'skills/agent-easy/SKILL.md'), 'utf8');
+  const frontmatter = /^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/;
+  assert.match(skill, frontmatter);
+  const body = skill.replace(frontmatter, '');
+  for (const [index, hook] of payloads.entries()) {
+    const agy = index === 0;
+    const denied = await invokeHook(hook, agy);
+    assert.equal(agy ? denied.decision : denied.hookSpecificOutput?.permissionDecision, 'deny');
+    const command = readRulesCommand(denied, readCommand);
+    const result = await run(command, [], { env, cwd: workspace, shell: true });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, body);
+    assert.deepEqual(await invokeHook(hook, agy), agy ? { decision: 'allow' } : {});
+  }
+
+  const [, , claudePayload] = payloads[1];
+  const missingId = await invokeHook([claudeCommand, workspace, { ...claudePayload, session_id: undefined }]);
+  assert.equal(missingId.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
 test('Antigravity upgrade, rollback and uninstall handle both legacy guard hook shapes', { timeout: 30000 }, async t => {
@@ -275,13 +335,13 @@ test('Antigravity upgrade, rollback and uninstall handle both legacy guard hook 
   const { PreInvocation, PreToolUse } = upgraded['agent-easy-guard'];
   assert.deepEqual(upgraded.adjacent, v1.adjacent);
   assert.equal(PreInvocation.length, 1);
-  assert.match(PreInvocation[0].command, /--event turn --antigravity --version version-/);
+  assert.match(PreInvocation[0].command, /^\S+ hooks\/guard-runner\.mjs --event turn$/);
   assert.deepEqual(PreInvocation[0], { type: 'command', command: PreInvocation[0].command, timeout: 5 });
   assert.equal(PreToolUse.length, 3);
   assert.deepEqual(PreToolUse[0], { ...mixed, hooks: [other, otherPrompt] });
   assert.deepEqual(PreToolUse[1], empty);
   const command = PreToolUse[2].hooks[0].command;
-  assert.match(command, /--event pre-tool --antigravity --version version-/);
+  assert.match(command, /^\S+ hooks\/guard-runner\.mjs --event pre-tool$/);
   assert.deepEqual(PreToolUse[2], { matcher: toolMatcher, hooks: [{ type: 'command', command, timeout: 5 }] });
   assert.deepEqual(read(home, pointer), { version: read(home, `${state}/active.json`).version });
   const cached = await run(process.execPath, ['hooks/guard-runner.mjs', '--event', 'pre-tool'], {
@@ -295,7 +355,8 @@ test('Antigravity upgrade, rollback and uninstall handle both legacy guard hook 
   assert.equal(fs.existsSync(path.join(home, pointer)), false);
   assert.equal(success(await execute(box, installArgs)).action, 'install');
   const beforeUninstall = read(home, hooksFile);
-  beforeUninstall['agent-easy-guard'].PreToolUse.push(oldTool, { matcher: toolMatcher, hooks: [oldTool] });
+  const flagged = { ...oldTool, command: `${oldTool.command} --antigravity --version version-deadbeef` };
+  beforeUninstall['agent-easy-guard'].PreToolUse.push(oldTool, { matcher: toolMatcher, hooks: [flagged] });
   write(home, hooksFile, beforeUninstall);
   assert.equal(success(await execute(box, ['--uninstall', '--no-sync'])).action, 'uninstall');
   assert.deepEqual(read(home, hooksFile), { adjacent: v1.adjacent,
@@ -314,29 +375,38 @@ test('cached Antigravity guard command follows the installed version through upg
   const pointer = path.join(cwd, 'hooks', 'current-version.json');
   const args = ['--hook-root', box.hookRoot, '--no-sync'];
   const version = () => read(home, `${state}/active.json`).version;
+  const versionReadCommand = version => read(home, `${runtime}/${version}/install-feedback.json`).readCommand;
   const checkout = process.cwd().split(/[\\/]\.work[\\/]tmp(?=[\\/]|$)/i)[0];
   const destination = path.join(checkout, 'install-hook-fixture', 'SKILL.md');
-  const cachedHook = (target = destination, hookEnv = env) => run(process.execPath, ['hooks/guard-runner.mjs', '--event', 'pre-tool'], {
-    cwd, env: hookEnv, input: JSON.stringify({ cwd: workspace, trajectoryId: 'fixture',
-      toolCall: { name: 'write_file', args: { Path: target } } }),
-  });
-  const checkGuard = async expected => {
+  const trajectoryId = randomUUID();
+  const registeredCommand = () => read(cwd, 'hooks.json')['agent-easy-guard'].PreToolUse[0].hooks[0].command;
+  const cachedHook = (command, target = destination, hookEnv = env) => {
+    const [node, ...args] = command.split(' ');
+    return run(node, args, { cwd, env: hookEnv, input: JSON.stringify({ cwd: workspace, trajectoryId,
+      toolCall: { name: 'write_file', args: { Path: target } } }) });
+  };
+  const checkGuard = async (expected, command) => {
     assert.deepEqual(read(cwd, 'hooks/current-version.json'), { version: expected });
-    assert.equal(success(await cachedHook()).decision, 'deny');
-    assert.deepEqual(success(await cachedHook(path.join(workspace, 'ordinary.txt'))), { decision: 'allow' });
+    const denied = success(await cachedHook(command));
+    assert.equal(denied.decision, 'deny');
+    readRulesCommand(denied, versionReadCommand(expected));
+    assert.deepEqual(success(await cachedHook(command, path.join(workspace, 'ordinary.txt'))), { decision: 'allow' });
   };
 
   assert.equal(success(await execute(box, args)).action, 'install');
   const first = version();
-  await checkGuard(first);
+  const unflagged = registeredCommand();
+  await checkGuard(first, unflagged);
+  const flagged = `${unflagged} --antigravity --version ${first}`;
   write(cwd, 'skills/agent-easy/scripts/guard.mjs', 'throw new Error("Unexpected plugin-local guard");\n');
   assert.equal(success(await execute(box, args)).action, 'install');
   const second = version();
+  const candidate = registeredCommand();
   assert.notEqual(first, second);
-  await checkGuard(second);
+  await checkGuard(second, flagged);
   const validPointer = fs.readFileSync(pointer);
   fs.writeFileSync(pointer, JSON.stringify({ version: '../' + second }));
-  const rejected = await cachedHook();
+  const rejected = await cachedHook(flagged);
   assert.equal(rejected.code, 1, rejected.stderr);
   assert.match(rejected.stderr, /无效的守卫运行体版本/);
   const external = path.join(box.root, 'foreign-runtime');
@@ -344,7 +414,7 @@ test('cached Antigravity guard command follows the installed version through upg
   const linkedVersion = 'version-deadbeef';
   fs.symlinkSync(external, path.join(home, runtime, linkedVersion), process.platform === 'win32' ? 'junction' : 'dir');
   fs.writeFileSync(pointer, JSON.stringify({ version: linkedVersion }));
-  const linked = await cachedHook();
+  const linked = await cachedHook(flagged);
   assert.equal(linked.code, 1, linked.stderr);
   assert.match(linked.stderr, /守卫运行体或版本指针不得经过链接/);
   fs.writeFileSync(pointer, validPointer);
@@ -372,7 +442,7 @@ syncBuiltinESMExports();
 `);
   const ready = path.join(box.root, 'pointer-read.json');
   const resume = path.join(box.root, 'resume-guard');
-  const inFlight = cachedHook(destination, { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+  const inFlight = cachedHook(flagged, destination, { ...env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
     TEST_GUARD_POINTER: pointer, TEST_GUARD_READY: ready, TEST_GUARD_RESUME: resume });
   try {
     const deadline = Date.now() + 5000;
@@ -389,9 +459,9 @@ syncBuiltinESMExports();
   }
   const reply = success(await inFlight);
   assert.equal(reply.decision, 'deny');
-  assert.match(reply.reason, /^DENY \[agent-easy\]: /);
+  readRulesCommand(reply, versionReadCommand(first));
   assert.equal(version(), first);
-  await checkGuard(first);
+  await checkGuard(first, candidate);
 });
 
 test('Windows discovers Codex from PATH then both profile locations and honors explicit selection', {
@@ -483,7 +553,9 @@ test('failed refresh rolls back mounts, configs and launch path while retaining 
 test('rollback uses only the installed JSON changes and preserves concurrent keys or conflicts', { timeout: 35000 }, async t => {
   const box = sandbox(t);
   const { home, env, hookRoot } = box;
-  const config = write(home, '.gemini/config/mcp_config.json', { mcpServers: { other: { command: 'original' } } });
+  const original = { 'agent-feedback': { command: 'old', tools: { feedback: { fixture: 'keep' }, sibling: { eager: false } } },
+    other: { command: 'original' } };
+  const config = write(home, '.gemini/config/mcp_config.json', { mcpServers: original });
   let mutate = true;
   const ls = http.createServer((_req, res) => {
     if (mutate) {
@@ -504,6 +576,7 @@ test('rollback uses only the installed JSON changes and preserves concurrent key
   const item = manifest.items.find(item => item.target === config);
   assert.equal(read(home, `${state}/${latest}/after/${item.slot}`).mcpServers.peer, undefined);
   const installed = JSON.parse(fs.readFileSync(config, 'utf8'));
+  assert.deepEqual(installed.mcpServers['agent-feedback'].tools, { feedback: { eager: true, fixture: 'keep' }, sibling: { eager: false } });
   fs.writeFileSync(config, JSON.stringify({ ...installed, mcpServers: { ...installed.mcpServers, 'agent-feedback': { command: 'concurrent' } } }));
   const blocked = await execute(box, ['--rollback']);
   assert.equal(blocked.code, 1, blocked.stderr);
@@ -512,7 +585,50 @@ test('rollback uses only the installed JSON changes and preserves concurrent key
   assert.equal(fs.existsSync(installed.mcpServers['agent-feedback'].args[0]), true);
   fs.writeFileSync(config, JSON.stringify(installed));
   assert.equal(success(await execute(box, ['--rollback'])).action, 'rollback');
-  assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), { mcpServers: { other: { command: 'original' }, peer: { command: 'concurrent' } } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), { mcpServers: { ...original, peer: { command: 'concurrent' } } });
+});
+
+test('Antigravity migrates legacy feedback settings into the shared MCP registry', { timeout: 35000 }, async t => {
+  const sharedPath = '.gemini/config/mcp_config.json';
+  const legacyPath = '.gemini/config/plugins/agent-feedback/mcp_config.json';
+  const legacyFeedback = { httpUrl: 'https://legacy.invalid/mcp', type: 'http', env: { LEGACY_TOKEN: 'fixture' },
+    tools: { feedback: { eager: false, legacy: 'keep', label: 'legacy' }, legacyTool: { eager: false } } };
+  const legacy = { 'agent-feedback': legacyFeedback, peer: { command: 'keep-legacy-peer' } };
+  const sharedFeedback = { url: 'https://shared.invalid/sse', type: 'sse', env: { SHARED_TOKEN: 'fixture' },
+    tools: { feedback: { eager: true, label: 'shared' }, sharedTool: { eager: true } } };
+  const shared = { 'agent-feedback': sharedFeedback, other: { command: 'keep-shared-peer' } };
+
+  for (const existingShared of [false, true]) {
+    const box = sandbox(t);
+    const { home, hookRoot } = box;
+    const oldConfig = existingShared ? legacy : { mcpServers: legacy, hostSetting: 'keep' };
+    const legacyFile = write(home, legacyPath, JSON.stringify(oldConfig, null, 2) + '\n');
+    const sharedFile = existingShared ? write(home, sharedPath, JSON.stringify(shared, null, 2) + '\n') : path.join(home, sharedPath);
+    const originalLegacy = fs.readFileSync(legacyFile);
+    const originalShared = existingShared ? fs.readFileSync(sharedFile) : undefined;
+    assert.equal(success(await execute(box, ['--hook-root', hookRoot])).action, 'install');
+
+    const installed = read(home, sharedPath);
+    assert.equal(Object.hasOwn(installed, 'mcpServers'), !existingShared);
+    const registered = installed.mcpServers ?? installed;
+    const { version } = read(home, `${state}/active.json`);
+    assert.deepEqual(registered['agent-feedback'], {
+      command: process.execPath,
+      args: [path.join(home, runtime, version, 'src/mcp-server.mjs')],
+      env: { HOME: home, USERPROFILE: home, AGENT_FEEDBACK_DIR: box.env.AGENT_FEEDBACK_DIR },
+      tools: existingShared ? {
+        ...legacyFeedback.tools, ...sharedFeedback.tools,
+        feedback: { ...legacyFeedback.tools.feedback, ...sharedFeedback.tools.feedback },
+      } : legacyFeedback.tools,
+    });
+    assert.deepEqual(registered.other, existingShared ? shared.other : undefined);
+    assert.deepEqual(read(home, legacyPath), existingShared ? { peer: legacy.peer } : { mcpServers: { peer: legacy.peer }, hostSetting: 'keep' });
+
+    assert.equal(success(await execute(box, ['--rollback'])).action, 'rollback');
+    assert.deepEqual(fs.readFileSync(legacyFile), originalLegacy);
+    if (existingShared) assert.deepEqual(fs.readFileSync(sharedFile), originalShared);
+    else assert.equal(fs.existsSync(sharedFile), false);
+  }
 });
 
 test('rollback accepts recorded feedback boxes after switch and uninstall', { timeout: 45000 }, async t => {
@@ -768,7 +884,10 @@ test('a busy Windows stage preserves the switch result, rollback, and lock relea
 
 test('no-sync keeps pre-existing client MCP entries, and malformed config stops before switching', { timeout: 30000 }, async t => {
   const box = sandbox(t);
-  const client = write(box.home, '.gemini/config/mcp_config.json', '{"mcpServers":{"agent-feedback":{"command":"previous"}}}');
+  const clientSettings = '{"mcpServers":{"agent-feedback":{"command":"previous","tools":{"feedback":{"fixture":"keep"}}}}}';
+  const client = write(box.home, '.gemini/config/mcp_config.json', clientSettings);
+  const unreadLegacy = 'invalid legacy config';
+  const legacy = write(box.home, '.gemini/config/plugins/agent-feedback/mcp_config.json', unreadLegacy);
   const settings = write(box.home, '.claude/settings.json', 'invalid');
   const result = await execute(box, ['--hook-root', box.hookRoot, '--no-sync']);
   assert.equal(result.code, 1, result.stderr);
@@ -776,6 +895,7 @@ test('no-sync keeps pre-existing client MCP entries, and malformed config stops 
   assert.equal(fs.existsSync(box.hookRoot), false);
   write(box.home, '.claude/settings.json', '{}');
   assert.equal(success(await execute(box, ['--hook-root', box.hookRoot, '--no-sync'])).ls, 'reconnect');
+  assert.equal(fs.readFileSync(client, 'utf8'), clientSettings);
   assert.equal(read(box.home, '.agents/mcp.json').mcpServers['agent-feedback'].command, process.execPath);
   const input = '安装检查 🧪';
   const bin = path.join(box.home, '.local/bin');
@@ -799,6 +919,7 @@ test('no-sync keeps pre-existing client MCP entries, and malformed config stops 
     assert.match(fs.readFileSync(path.join(folder, fs.readdirSync(folder)[0]), 'utf8'), /安装检查 🧪/u);
   }
   assert.equal(success(await execute(box, ['--uninstall', '--no-sync'])).action, 'uninstall');
-  assert.equal(JSON.parse(fs.readFileSync(client, 'utf8')).mcpServers['agent-feedback'].command, 'previous');
+  assert.equal(fs.readFileSync(client, 'utf8'), clientSettings);
+  assert.equal(fs.readFileSync(legacy, 'utf8'), unreadLegacy);
   assert.equal(fs.existsSync(settings), true);
 });

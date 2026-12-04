@@ -1,14 +1,16 @@
-import { audit, feedback, isCommitHash, submitLegacyFeedback } from './core.mjs';
+import { DEFAULT_AUDIT_DAYS, audit, feedback, isCommitHash, submitLegacyFeedback } from './core.mjs';
 import { startMcpServer, TARGET_DESCRIPTION } from './mcp-server.mjs';
 
+const AUDIT_USAGE = 'agent-easy audit [天数]';
+const AUDIT_HELP = AUDIT_USAGE + '\n天数  默认为 ' + DEFAULT_AUDIT_DAYS + ' 天，0 列出全部变更单。\n';
 const HELP = [
   '记录、查询或结案反馈',
   'agent-easy [--cwd <目录>] [--] [<target> [<正文>|-]]',
   'agent-easy --urgent <target> <正文>|-',
   'agent-easy bind <target>',
   'agent-easy digest <target>',
-  'agent-easy -d <单号...> (--commit <提交号> | --duplicate "<单号> <依据>" | --wontfix <依据>) [--sheet <仓内路径>]',
-  'agent-easy audit [天数]',
+  'agent-easy -d <单号...> (--commit <提交号> | --duplicate "<单号> <依据>" | --wontfix <依据>)',
+  AUDIT_USAGE,
   'target  ' + TARGET_DESCRIPTION + '。- 从 stdin 读正文，-- 后为字面参数。',
 ].join('\n') + '\n';
 
@@ -105,9 +107,13 @@ export async function runCli(argv = process.argv.slice(2), {
         if (sheet) request.sheet = sheet;
         result = await feedback(request, { mode: 'cli', cwd, env });
       } else if (!literal && first === 'audit') {
+        if (!flags.urgent && values.length === 2 && ['--help', '-h'].includes(second)) {
+          stdout.write(AUDIT_HELP);
+          return 0;
+        }
         const days = commandOptions(values.slice(1), flags, /^--cwd(?:=|$)/);
         if (flags.urgent || days.length > 1 || (days.length && !/^\d+$/.test(days[0]))) throw invalid();
-        result = audit(flags.cwd ?? process.cwd(), days.length ? Number(days[0]) : 7, { env });
+        result = audit(flags.cwd ?? process.cwd(), days.length ? Number(days[0]) : undefined, { env });
       } else {
         const { cwd, urgent } = flags;
         if (rest.length || (!literal && first?.startsWith('-'))) throw invalid();
