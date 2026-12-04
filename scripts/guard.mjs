@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
-  appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
   realpathSync, statSync, writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { feedbackArchived, feedbackRoot, parseSheetLinks, targetResolver } from './link-contract.mjs';
 
 const home = homedir();
+const archiveRoot = feedbackRoot(home, process.env.AGENT_FEEDBACK_DIR);
 const hostCwd = process.cwd();
 const agyPluginPath = /\/\.gemini\/config\/plugins\/agent-easy-guard(?:\/|$)/i;
 const cacheRoot = join(home, '.agents', '.cache');
@@ -21,6 +24,7 @@ const docExtensions = new Set(['.md', '.mdc', '.txt', '.yaml', '.yml', '.json'])
 const exemptPath = /\/(?:\.work\/(?:changes|reports|tmp)|clean|\.git|node_modules|\.agents\/(?:\.cache|backups))\//;
 const codeDirectory = /\/(?:scripts|tools|src|dist|build|bin|test|tests)\//;
 const heading = /^\s*(?:#{1,6}\s+|[-+*]\s+|\d+[.)]\s+)?(?:\*\*)?(改前|改后|改动原因|痛点、阻塞|期望结果)(?=[\s*：:]|$)/gm;
+const sheetMetadata = /^[^\S\r\n]*(?:关联反馈|归属会话)[：:][^\r\n]*/gm;
 const canonicalPaths = new Map();
 
 const slash = (path) => path.replaceAll('\\', '/');
@@ -236,16 +240,56 @@ function expandPath(token) {
   return group[1].split(',').flatMap((part) => expandPath(before + part + after));
 }
 
+function isArchived(link) {
+  try {
+    return feedbackArchived(archiveRoot, link);
+  } catch {
+    // An unreadable archive cannot establish that a ticket is closed.
+    return false;
+  }
+}
+
+function readTargetMap(file) {
+  const config = lstatSync(file, { throwIfNoEntry: false });
+  if (!config) return {};
+  if (config.isFile()) return JSON.parse(readText(file));
+}
+
+let resolveTarget;
+function canonicalTarget(name) {
+  if (!resolveTarget) {
+    try {
+      const installed = join(home, '.agents', 'agent-easy');
+      const source = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+      const aliasRoot = /^version-[a-f0-9-]+$/.test(basename(source)) &&
+        fileKey(dirname(source)) === fileKey(canonical(installed)) ? source : installed;
+      resolveTarget = targetResolver(
+        readTargetMap(join(archiveRoot, 'targets.json')),
+        readTargetMap(join(aliasRoot, 'private-target-aliases.json')),
+      );
+    } catch {
+      // An unreadable map cannot establish a canonical name for a link.
+      resolveTarget = () => undefined;
+    }
+  }
+  return resolveTarget(name);
+}
+
 function parseSheet(raw) {
   if (new Set([...raw.matchAll(heading)].map((item) => item[1])).size !== 5) return;
+  const { links, invalid } = parseSheetLinks(raw, canonicalTarget);
+  if (invalid) return { invalid };
+  if (links.length && links.every(isArchived)) return;
+
+  const body = raw.replace(sheetMetadata, '');
   const entries = new Set();
-  for (const [, code, quoted, token] of raw.matchAll(/`([^`\r\n]+)`|"([^"\r\n]+)"|([^\s`"'<>|\[\]()，。；：、]+)/g)) {
+  for (const [, code, quoted, token] of body.matchAll(/`([^`\r\n]+)`|"([^"\r\n]+)"|([^\s`"'<>|\[\]()，。；：、]+)/g)) {
     const path = slash(code ?? quoted ?? token.replace(/^\*+|[*,.;!?]+$/g, ''));
     for (const entry of expandPath(path)) {
       if (entry.includes('/') || docExtensions.has(extname(entry).toLowerCase())) entries.add(entry);
     }
   }
-  return { text: pathKey(raw), entries };
+  return { text: pathKey(body), entries };
 }
 
 function namesSkill(text, value) {
@@ -472,18 +516,26 @@ function guard(payload, now, event, isAgy) {
   const evaluated = new Map();
   for (const target of targets) {
     let hasCompliantSheet = false;
+    let hasInvalidLinks = false;
     let matched = false;
     for (const { root, path } of changeSheets(target, cwd, session.lastWorkspace)) {
       if (!evaluated.has(path)) evaluated.set(path, parseSheet(readText(path)));
       const sheet = evaluated.get(path);
       if (!sheet) continue;
+      if (sheet.invalid) {
+        hasInvalidLinks = true;
+        continue;
+      }
       hasCompliantSheet = true;
       matched = matchesTarget(sheet, root, target);
       if (matched) break;
     }
     if (matched) continue;
     const cause = hasCompliantSheet ? '现有五栏变更单未覆盖目标路径 ' + target.identities[0].rel : '无五栏合规变更单';
-    const reason = 'DENY [agent-easy]: ' + cause + '。读 agent-easy/SKILL.md，先在 .work/changes/ 立齐覆盖所有目标路径的五栏单再改。';
+    const repair = hasInvalidLinks
+      ? '五栏变更单的关联反馈格式无效。请在 .work/changes/ 修正为规范目标/完整单号，多条用逗号分隔。'
+      : cause + '。读 agent-easy/SKILL.md，先在 .work/changes/ 立齐覆盖所有目标路径的五栏单再改。';
+    const reason = 'DENY [agent-easy]: ' + repair;
     if (isAgy) return { decision: 'deny', reason };
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
   }

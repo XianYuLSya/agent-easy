@@ -1,0 +1,9 @@
+{
+  "name": "agent-easy",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "agent-easy": "bin/agent-easy.mjs", "agent-feedback": "bin/agent-easy.mjs" },
+  "scripts": { "test": "node --test" }
+}
