@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { linkContractUrl, packageRoot } from './layout.mjs';
+import { feedbackLockDirectory, linkContractUrl, packageRoot } from './layout.mjs';
 
 const { isTarget, targetResolver } = await import(linkContractUrl);
 export { isTarget };
@@ -54,7 +54,7 @@ function removeEmpty(dir) {
 
 export async function withLock(root, name, operation) {
   ensureDir(root);
-  const parent = path.join(root, '.agent-easy-locks');
+  const parent = path.join(root, feedbackLockDirectory);
   ensureDir(parent);
   const lock = path.join(parent, name);
   const token = process.pid + '-' + randomUUID();

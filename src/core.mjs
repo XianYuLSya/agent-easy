@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { linkContractUrl, packageRoot } from './layout.mjs';
+import { feedbackTempPrefix, linkContractUrl, packageRoot, sequenceDirectory } from './layout.mjs';
 import { changeRegistry, ensureDir, isTarget, pidAlive, readJson, readRegistry, stat, withLock, writeJson } from './registry.mjs';
 import { git, openRouter, pinnedRoute, repository, samePath, sameRepo, titleMatches } from './router.mjs';
 
@@ -11,12 +11,6 @@ const { feedbackRoot, feedbackArchived, parseSheetLinks } = await import(linkCon
 export const PACKAGE_VERSION = '1.0.0';
 const LEGACY_CATEGORIES = ['skill', 'skills', 'mcp', 'plugin', 'plugins', 'tool', 'tools'];
 const TARGET_PREFIX = /^(?:(?:skill|mcp|plugin|tool):|(?:skills?|mcp|plugins?|tools?)\/)\s*/i;
-const SCRIPT_TARGET = /\.(?:ps1|psm1|py|mjs|cjs|js|ts|tsx|sh|bash|bat|cmd)$/i;
-const HOST_PRIMITIVES = new Set([
-  'exec_command', 'apply_patch', 'functions.exec', 'write_stdin', 'run_command', 'read_file',
-  'write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'view_file',
-  'grep_search', 'find_by_name',
-]);
 const RANDOM_TAIL = /-([a-f0-9]{4})(?:-\d+)?$/i;
 const META_COMMENT = /^<!--((?:(?!-->)[^\r\n])*)-->[ \t]*(?:\r?\n|$)/;
 const FRONTMATTER = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m;
@@ -66,11 +60,14 @@ function readBody(raw) {
   const text = raw.replace(/^\uFEFF/, '');
   const comment = text.match(META_COMMENT);
   const body = comment ? text.slice(comment[0].length) : text;
-  const legacy = comment?.[1].split(' | ').length === 3 ? null : legacyFrontmatter(body);
+  const fields = comment?.[1].split(' | ');
+  const modern = fields?.length === 3;
+  const legacy = modern ? null : legacyFrontmatter(body);
   const commentTime = Date.parse(comment?.[1].split('|', 1)[0].trim());
   return {
     body: (legacy?.body ?? body).replace(/\r\n/g, '\n').trim(),
     timestamp: Number.isFinite(commentTime) ? commentTime : Date.parse(legacy?.meta.get('createdAt')),
+    number: modern ? / #([1-9]\d*)$/.exec(fields[2].trimEnd())?.[1] : undefined,
   };
 }
 
@@ -124,7 +121,13 @@ function gitProjectRoot(dir) {
 }
 
 function projectName(cwd) {
-  const workingDir = path.resolve(cwd);
+  if (!cwd) return '来源未提供';
+  let workingDir;
+  try {
+    workingDir = fs.realpathSync.native(cwd);
+    if (!fs.statSync(workingDir).isDirectory()) return '来源未提供';
+  }
+  catch { return '来源未提供'; }
   const leaf = path.basename(workingDir);
   for (let dir = workingDir; ; dir = path.dirname(dir)) {
     let repoRoot;
@@ -248,53 +251,114 @@ export function feedbackCounts(root, runtimeRoot = packageRoot) {
   return { pending: tickets.length - archived, archived };
 }
 
+export function feedbackTicketIds(root, runtimeRoot = packageRoot) {
+  const { canonical } = readRegistry(root, runtimeRoot);
+  return new Set(ticketInventory(root, canonical).map(ref));
+}
+
 function ticketBody(ticket) {
   const info = stat(ticket.file);
   if (!info?.isFile()) return;
   const raw = ifPresent(() => fs.readFileSync(ticket.file, 'utf8'));
   if (raw === undefined) return;
-  const { body, timestamp } = readBody(raw);
-  return { ...ticket, body, time: Number.isFinite(timestamp) ? timestamp : Number(info.mtimeMs) };
+  const { body, timestamp, number } = readBody(raw);
+  return { ...ticket, body, number, time: Number.isFinite(timestamp) ? timestamp : Number(info.mtimeMs) };
 }
 
-function listTickets(tickets, target) {
+function sequenceBooks(root, target, canonical) {
+  const key = fileKey(target);
+  const dir = path.join(root, sequenceDirectory);
+  const books = new Map();
+  if (!stat(dir)?.isDirectory()) return books;
+  const readBook = (file, owner) => {
+    const book = readJson(file);
+    if (book === undefined) return;
+    const { next, map } = book ?? {};
+    if (!Number.isSafeInteger(next) || next < 1 || !map || typeof map !== 'object' || Array.isArray(map) ||
+        Object.entries(map).some(([seq, id]) => !/^[1-9]\d*$/.test(seq) || Number(seq) >= next ||
+          typeof id !== 'string' || !/^\d{8}-\d{6}-[a-f0-9]{4}(?:-\d+)?$/i.test(id))) {
+      throw new Error('反馈号簿无效；请从备份恢复后重试');
+    }
+    books.set(fileKey(owner), { file, next, map });
+  };
+  const primary = path.join(dir, target + '.json');
+  readBook(primary, target);
+  for (const { name } of entries(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const owner = path.basename(name, '.json');
+    if (!isTarget(owner) || books.has(fileKey(owner)) || fileKey(canonical(owner)) !== key) continue;
+    readBook(path.join(dir, name), owner);
+  }
+  return books;
+}
+
+function listTickets(tickets, target, books) {
   if (target === undefined) {
     const byTarget = new Map();
     for (const item of tickets) byTarget.set(item.target, (byTarget.get(item.target) ?? 0) + 1);
     return [...byTarget].sort(([a, na], [b, nb]) => nb - na || a.localeCompare(b))
       .map(([name, count]) => name + ':' + count).join(' ') || NO_TICKETS;
   }
-  return tickets.filter(item => item.target === target).map(ticketBody).filter(Boolean)
-    .sort((a, b) => b.time - a.time || b.id.localeCompare(a.id)).map(({ id, body, file }) => {
+  return tickets.filter(item => fileKey(item.target) === fileKey(target)).map(ticketBody).filter(Boolean)
+    .sort((a, b) => b.time - a.time || b.id.localeCompare(a.id)).map(({ id, body, file, number }) => {
       const firstLine = body.split('\n', 1)[0].replace(/^# /, '').trim();
       const display = [...body].length <= 240 ? body : [...firstLine].slice(0, 80).join('') + ' (' + file + ')';
-      return '[' + id + '] ' + display;
+      const label = number && books?.some(({ map }) => fileKey(map[number] ?? '') === fileKey(id)) ? '#' + number : id;
+      return '[' + label + '] ' + display;
     }).join('\n\n') || NO_TICKETS;
 }
 
 const normalizedBody = raw => raw.replace(/\r\n?/g, '\n').trim();
 
-function writeTicket(root, target, body, env, cwd = process.cwd()) {
-  const dir = path.join(root, target);
-  const archive = path.join(root, '.done');
-  const archived = path.join(archive, target);
-  const hasArchive = stat(archive)?.isDirectory() && stat(archived)?.isDirectory();
-  const iso = new Date().toISOString();
-  const stamp = iso.slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
-  const project = env.AGENT_FEEDBACK_PROJECT || projectName(cwd);
-  const markdown = metadataLine(iso, project, hostName(env)) + '\n' + body + '\n';
-  ensureDir(dir);
+function newTicketId(root, target, canonical, books, stamp) {
+  const key = fileKey(target);
+  const occupied = new Set(books.flatMap(({ map }) => Object.values(map).map(fileKey)));
+  for (const ticket of ticketInventory(root, canonical)) {
+    if (fileKey(ticket.target) === key) occupied.add(fileKey(ticket.id));
+  }
+  const archive = path.join(root, '.done', target);
+  const hasArchive = stat(path.dirname(archive))?.isDirectory() && stat(archive)?.isDirectory();
   for (let i = 0; i < 12; i += 1) {
     const id = stamp + '-' + crypto.randomBytes(2).toString('hex');
-    if (hasArchive && (stat(path.join(archived, id + '.md')) || stat(path.join(archived, id + '.receipt.json')))) continue;
-    try {
-      fs.writeFileSync(path.join(dir, id + '.md'), markdown, { flag: 'wx' });
-      return id;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
+    if (!occupied.has(id) && (!hasArchive || !stat(path.join(archive, id + '.receipt.json')))) return id;
   }
   throw new Error('未生成唯一单号；请重试写入');
+}
+
+function writeTicket(root, target, canonical, body, env, cwd) {
+  const key = fileKey(target);
+  const dir = path.join(root, target);
+  const seqDir = path.join(root, sequenceDirectory);
+  ensureDir(seqDir);
+  const books = sequenceBooks(root, target, canonical);
+  const book = books.get(key) ?? { file: path.join(seqDir, target + '.json'), next: 1, map: {} };
+  const number = Math.max(book.next, ...[...books.values()].map(value => value.next));
+  if (number === Number.MAX_SAFE_INTEGER) throw new Error('反馈号簿已达上限；请核对号簿后重试');
+  const iso = new Date().toISOString();
+  const stamp = iso.slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+  const id = newTicketId(root, target, canonical, [...books.values()], stamp);
+  const project = env.AGENT_FEEDBACK_PROJECT || projectName(cwd);
+  const bytes = Buffer.from(metadataLine(iso, project, hostName(env) + ' #' + number) + '\n' + body + '\n');
+  const temp = path.join(dir, feedbackTempPrefix + crypto.randomUUID());
+  ensureDir(dir);
+  const fd = fs.openSync(temp, 'wx');
+  try {
+    try {
+      for (let offset = 0; offset < bytes.length;) {
+        const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+        if (written === 0) throw Object.assign(new Error('反馈票写入未完成'), { code: 'EIO' });
+        offset += written;
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    writeJson(book.file, { next: number + 1, map: { ...book.map, [number]: id } });
+    fs.linkSync(temp, path.join(dir, id + '.md'));
+    return { id, number };
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 const properties = { target: 'string', add: 'string', done: 'object', urgent: 'boolean',
@@ -328,6 +392,23 @@ function validate(args, legacy) {
   }
 }
 
+const shortReference = raw => /^(?:(?<name>[^/]+)\/)?#(?<number>[1-9]\d*)$/.exec(raw.trim())?.groups;
+const missingShortTarget = '短号缺少目标，请填写 target 或使用 目标/#1';
+
+function chooseShortTicket(raw, short, target, inventory, canonical, booksFor) {
+  const scope = short.name === undefined ? target : normalizeTarget(short.name, canonical);
+  if (!scope) throw new Error(missingShortTarget);
+  const key = fileKey(scope);
+  const ids = new Set(booksFor(scope).map(({ map }) => map[short.number]).filter(Boolean).map(fileKey));
+  const found = inventory.filter(ticket => fileKey(ticket.target) === key && ids.has(fileKey(ticket.id)) &&
+    ticketBody((ticket.archives.length ? ticket.archives : ticket.active)[0])?.number === short.number);
+  if (!found.length || (target && fileKey(target) !== key)) {
+    throw new Error('找不到单号 ' + raw + '；请查询后重填单号');
+  }
+  if (found.length > 1) throw new Error('短号 ' + raw + ' 有歧义；请使用目标名/完整单号');
+  return found[0];
+}
+
 function chooseTicket(raw, target, tickets, canonical) {
   const parts = raw.trim().split('/');
   const fileId = parts.pop();
@@ -335,7 +416,8 @@ function chooseTicket(raw, target, tickets, canonical) {
   const name = parts.length === 1 ? normalizeTarget(parts[0], canonical) : undefined;
   const tail = parts.length === 0 && /^[a-f0-9]{4}$/i.test(id) ? id.toLowerCase() : null;
   const matches = ticket => (
-    parts.length < 2 && (!target || ticket.target === target) && (!name || ticket.target === name) &&
+    parts.length < 2 && (!target || fileKey(ticket.target) === fileKey(target)) &&
+    (!name || fileKey(ticket.target) === fileKey(name)) &&
     (fileKey(ticket.id) === fileKey(id) || (tail && ticket.id.match(RANDOM_TAIL)?.[1].toLowerCase() === tail))
   );
   const found = tickets.filter(matches);
@@ -580,10 +662,23 @@ function archiveTickets(context, args, target, caller) {
   const current = readRegistry(root, runtimeRoot);
   const canonical = current.canonical;
   const inventory = ticketInventory(root, canonical);
-  const selected = [...new Set(args.done.map(id => chooseTicket(id, target && canonical(target), inventory, canonical)))];
+  const books = new Map();
+  const booksFor = scope => {
+    const key = fileKey(scope);
+    if (!books.has(key)) books.set(key, [...sequenceBooks(root, scope, canonical).values()]);
+    return books.get(key);
+  };
+  const choose = (id, scope, duplicate = false) => {
+    const short = shortReference(id);
+    if (!short) return chooseTicket(id, duplicate ? undefined : scope, inventory, canonical);
+    return chooseShortTicket(id, short, duplicate && short.name ? undefined : scope, inventory, canonical, booksFor);
+  };
+  const scope = target && canonical(target);
+  const selected = [...new Set(args.done.map(id => choose(id, scope)))];
   let proof = parseProof(args.proof);
   if (proof.kind === 'duplicate') {
-    const original = chooseTicket(proof.reference, undefined, inventory, canonical);
+    const targets = new Set(selected.map(ticket => ticket.target));
+    const original = choose(proof.reference, targets.size === 1 ? selected[0].target : undefined, true);
     if (selected.some(ticket => ticket.reference === original.reference)) {
       throw new Error('归并目标同时位于本批待归档；请指定其他已存在单号');
     }
@@ -792,27 +887,28 @@ export async function feedback(args = {}, options = {}) {
     const cwd = mode === 'cli' ? path.resolve(options.cwd ?? process.cwd()) : undefined;
     const requestedId = options.conversationId ?? (mode === 'cli' ? env.ANTIGRAVITY_CONVERSATION_ID || undefined : undefined);
     const conversationId = validConversation(requestedId) ? requestedId : undefined;
-    const context = { env, root, runtimeRoot, mode, conversationId, homeDir: options.homeDir ?? os.homedir() };
-    const registry = readRegistry(root, runtimeRoot);
-    const rawTarget = args.target;
-    let target;
-    if (rawTarget !== undefined) {
-      const name = stripTargetPrefix(rawTarget);
-      if (args.add !== undefined && !options.legacy && (SCRIPT_TARGET.test(name) || HOST_PRIMITIVES.has(name.toLowerCase()))) {
-        throw new Error('target 不能填脚本文件名或内置原语名；请改填归属 skill、插件或项目名');
-      }
-      target = normalizeTarget(options.legacy ? name.replace(/^\./, '@') : name, registry.canonical);
-    }
-    const entry = registry.entry(target);
+    const context = { env, root, runtimeRoot, mode, conversationId, homeDir: resolveHomeDir(options.homeDir, env) };
+    const name = args.target === undefined ? undefined : stripTargetPrefix(args.target);
+    const targetFor = canonical => name === undefined ? undefined :
+      normalizeTarget(options.legacy ? name.replace(/^\./, '@') : name, canonical);
     if (args.add !== undefined) {
       const body = normalizedBody(args.add);
-      const id = await withLock(root, 'archive', () => writeTicket(root, target, body, env, cwd ?? options.cwd));
+      targetFor();
+      const { id, number, target, entry } = await withLock(root, 'archive', () => {
+        const registry = readRegistry(root, runtimeRoot);
+        const target = targetFor(registry.canonical);
+        return { ...writeTicket(root, target, registry.canonical, body, env, cwd ?? options.sourceCwd),
+          target, entry: registry.entry(target) };
+      });
       if (args.urgent === true) {
         try { await deliver(context, target, entry, { id, hash: digest(body) }); }
         catch { /* The ticket is already in the local inbox. */ }
       }
-      return '已记录: ' + id;
+      return options.legacy ? '已记录: ' + id : '#' + number;
     }
+    const registry = readRegistry(root, runtimeRoot);
+    const target = targetFor(registry.canonical);
+    const entry = registry.entry(target);
     if (args.bind === true) {
       if (requestedId !== undefined && !conversationId) throw new Error(bindError);
       return await bindTarget({ ...context, cliRepo: cwd && repository(cwd) }, target, entry);
@@ -826,6 +922,12 @@ export async function feedback(args = {}, options = {}) {
     }
     if (args.done !== undefined) {
       const proof = parseProof(args.proof);
+      if (!target && args.done.some(id => {
+        const short = shortReference(id);
+        return short && short.name === undefined;
+      })) {
+        throw new Error(missingShortTarget);
+      }
       let hostRepo;
       if (conversationId && (proof.kind === 'commit' || args.sheet)) {
         const snapshot = await (await openRouter(context))?.snapshot();
@@ -836,7 +938,10 @@ export async function feedback(args = {}, options = {}) {
       if (!stat(root)?.isDirectory()) throw new Error('找不到待办单号；请查询待办后重试');
       return await withLock(root, 'archive', () => archiveTickets(archiveContext, args, target, caller));
     }
-    return listTickets(pendingTickets(root, registry.canonical), target);
+    const tickets = pendingTickets(root, registry.canonical);
+    const books = !options.legacy && target !== undefined
+      ? [...sequenceBooks(root, target, registry.canonical).values()] : undefined;
+    return listTickets(tickets, target, books);
   } catch (error) {
     if (!error.code) throw error;
     throw new Error('反馈箱操作失败（' + error.code + '）；请检查反馈目录和权限后重试', { cause: error });

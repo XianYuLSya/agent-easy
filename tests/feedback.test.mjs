@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { audit, feedback, feedbackCounts } from '../src/core.mjs';
+import { audit, feedback, feedbackCounts, feedbackTicketIds } from '../src/core.mjs';
+import { feedbackTempPrefix, sequenceDirectory, skillRoot } from '../src/layout.mjs';
 import { startMcpServer } from '../src/mcp-server.mjs';
 
 const pkg = fileURLToPath(new URL('../', import.meta.url));
@@ -43,7 +44,7 @@ function sandbox(t) {
   const runtimeRoot = path.join(tmp, 'runtime');
   fs.mkdirSync(home);
   const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([key]) => !/^(?:ANTIGRAVITY_|AGY_BRIDGE_|AGENT_FEEDBACK_|GIT_|CODEX_)/i.test(key)));
+    .filter(([key]) => !/^(?:ANTIGRAVITY_|AGY_BRIDGE_|AGENT_FEEDBACK_|CLAUDE|GIT_|CODEX_)/i.test(key)));
   Object.assign(env, {
     HOME: home, USERPROFILE: home, TEMP: tmp, TMP: tmp, TMPDIR: tmp, AGENT_FEEDBACK_DIR: root,
     FEEDBACK_TEST_DIR: tmp,
@@ -119,9 +120,20 @@ const reply = result => JSON.parse(ok(result)).result;
 const value = result => result.content[0].text;
 const single = (box, args, session) => reply(box.node([mcp], ndjson(call(1, args, session))));
 
-function idFrom(result) {
+function legacyIdFrom(result) {
   assert.match(result, /^已记录: \d{8}-\d{6}-[0-9a-f]{4}$/);
   return result.slice('已记录: '.length);
+}
+
+function sequenceFile(box, name = target) {
+  return path.join(box.root, sequenceDirectory, name + '.json');
+}
+
+function idFor(box, number, name = target) {
+  assert.match(number, /^#[1-9]\d*$/);
+  const id = fromJson(sequenceFile(box, name)).map[number.slice(1)];
+  assert.match(id, /^\d{8}-\d{6}-[a-f0-9]{4}$/);
+  return id;
 }
 
 test('stdio discovery exposes exactly the flat contract and keeps the service and old tool calls', t => {
@@ -135,10 +147,28 @@ test('stdio discovery exposes exactly the flat contract and keeps the service an
   assert.equal(result[0].serverInfo.name, 'agent-feedback');
   const [tool] = result[1].tools;
   assert.equal(result[1].tools.length, 1);
-  assert.equal(tool.description, '记录、查询或结案反馈');
-  assert.deepEqual(Object.keys(tool.inputSchema.properties), ['target', 'add', 'done', 'urgent', 'bind', 'notify', 'proof', 'sheet']);
-  assert.equal(tool.inputSchema.additionalProperties, false);
-  const id = idFrom(value(result[2]));
+  assert.deepEqual(tool, {
+    name: 'feedback',
+    description: '记录、查询或结案反馈',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        target: { type: 'string', description: 'Skill、插件或项目名' },
+        add: { type: 'string', minLength: 1, maxLength: 600, description: '问题与改法，须有 target' },
+        done: { type: 'array', minItems: 1, items: { type: 'string' },
+          description: '#短号须有目标，也可用目标/#短号、完整单号或唯一四位尾号' },
+        urgent: { type: 'boolean', description: '仅随 add，用于当前阻断' },
+        bind: { type: 'boolean', description: '仅与 target 同传' },
+        notify: { type: 'boolean', description: '仅与 target 同传' },
+        proof: { type: 'string', minLength: 1, description: '随 done：已验证提交号，或 duplicate:<单号> <依据> / wontfix:<依据>' },
+        sheet: { type: 'string', description: '可选，仅随 done 清理本会话关联的历史变更单' },
+      },
+      dependentRequired: { add: ['target'], done: ['proof'], sheet: ['done'], proof: ['done'],
+        urgent: ['add'], bind: ['target'], notify: ['target'] },
+    },
+  });
+  const id = legacyIdFrom(value(result[2]));
   assert.equal(value(result[3]), '[' + id + '] # 旧入口\n\n正文');
   assert.deepEqual(single(box, { extra: true }), {
     content: [{ type: 'text', text: '反馈参数无效；请按 feedback 说明填写参数' }], isError: true,
@@ -157,27 +187,34 @@ test('Content-Length accepts split UTF-8, multi-header frames and queued reads',
     const body = JSON.stringify(message);
     return Buffer.from('Content-Type: application/json\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
   };
-  const bytes = Buffer.concat([frame(call(1, { target, add: '补上表头 🧪' })), frame(call(2, { target }))]);
+  const bytes = Buffer.concat([
+    frame(call(1, { target, add: '补上表头 🧪' })),
+    frame(call(2, { target })),
+    frame(call(3, { done: ['#1'], proof: reason })),
+  ]);
   const split = bytes.indexOf(Buffer.from('🧪')) + 2;
   input.write(bytes.subarray(0, split));
   input.end(bytes.subarray(split));
-  for (let i = 0; i < 100 && frames.length < 2; i += 1) await delay(10);
+  for (let i = 0; i < 100 && frames.length < 3; i += 1) await delay(10);
   const results = frames.map(chunk => {
     const headerEnd = chunk.indexOf('\r\n\r\n');
     const body = chunk.subarray(headerEnd + 4);
     assert.equal(Number(chunk.subarray(0, headerEnd).toString().split(': ')[1]), body.length);
     return JSON.parse(body).result;
   });
-  const id = idFrom(value(results[0]));
-  assert.equal(value(results[1]), '[' + id + '] 补上表头 🧪');
+  assert.equal(value(results[0]), '#1');
+  assert.equal(value(results[1]), '[#1] 补上表头 🧪');
+  assert.deepEqual(results[2], {
+    content: [{ type: 'text', text: '短号缺少目标，请填写 target 或使用 目标/#1' }], isError: true,
+  });
 });
 
 test('CLI preserves literal targets, UTF-8 stdin and hook, submit, list and mcp subcommands', t => {
   const box = sandbox(t);
-  const id = idFrom(ok(box.node([cli, '--', 'digest', '-'], '管道正文 🧪\r\n第二行')).trim());
-  assert.equal(ok(box.node([cli, '--', 'digest'])), '[' + id + '] 管道正文 🧪\n第二行\n');
+  const id = idFor(box, ok(box.node([cli, '--', 'digest', '-'], '管道正文 🧪\r\n第二行')).trim(), 'digest');
+  assert.equal(ok(box.node([cli, '--', 'digest'])), '[#1] 管道正文 🧪\n第二行\n');
   assert.equal(ok(box.node([cli, 'hook', '--host', 'claude'])), '{}\n');
-  const legacy = idFrom(ok(box.node([cli, 'submit', '--name', 'sample', '--content=反馈'])).trim());
+  const legacy = legacyIdFrom(ok(box.node([cli, 'submit', '--name', 'sample', '--content=反馈'])).trim());
   assert.equal(ok(box.node([cli, 'list', '--name', 'sample'])), '[' + legacy + '] 反馈\n');
   assert.equal(value(reply(box.node([cli, 'mcp'], ndjson(call(1, {}))))), 'digest:1 sample:1');
   const error = box.node([cli, '-d', id.slice(-4)]);
@@ -187,13 +224,36 @@ test('CLI preserves literal targets, UTF-8 stdin and hook, submit, list and mcp 
   assert.equal(ok(box.node([cli, '-d', id.slice(-4), '--wontfix', '保留原行为'])), '已归档: 1\n');
 });
 
+test('public CLI help and the normal short-number turn match the feedback contract', t => {
+  const box = sandbox(t);
+  assert.equal(ok(box.node([cli, '--help'])), [
+    '记录、查询或结案反馈',
+    'agent-easy [--cwd <目录>] [--] [<target> [<正文>|-]]',
+    'agent-easy --urgent <target> <正文>|-',
+    'agent-easy bind <target>',
+    'agent-easy digest <target>',
+    'agent-easy -d <目标/#短号|单号>... (--commit <提交号> | --duplicate "<单号> <依据>" | --wontfix <依据>)',
+    'agent-easy audit [天数]',
+    'target  Skill、插件或项目名。- 从 stdin 读正文，-- 后为字面参数。',
+    '',
+  ].join('\n'));
+  assert.equal(ok(box.node([cli, '排版', '预览漏掉末页，请包含末页。'])), '#1\n');
+  assert.equal(ok(box.node([cli, '排版'])), '[#1] 预览漏掉末页，请包含末页。\n');
+  const missing = box.node([cli, '-d', '#1', '--wontfix', '已覆盖']);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, '');
+  assert.equal(missing.stderr, '短号缺少目标，请填写 target 或使用 目标/#1\n');
+  assert.equal(ok(box.node([cli, '-d', '排版/#1', '--wontfix', '已覆盖'])), '已归档: 1\n');
+  assert.equal(ok(box.node([cli, '排版'])), '无待办反馈\n');
+});
+
 test('CLI treats flag-like positional bodies literally and restricts the commit option to hashes', t => {
   const box = sandbox(t);
   for (const body of ['--urgent', '--cwd', '--cwd=somewhere', '--commit', '--sheet', '--']) {
-    const id = idFrom(ok(box.node([cli, target, body])).trim());
+    const id = idFor(box, ok(box.node([cli, target, body])).trim());
     assert.match(text(box.pending(id)), new RegExp('\n' + body + '\n$'));
   }
-  const id = idFrom(ok(box.node([cli, '--urgent', '--', 'digest', '--cwd'])).trim());
+  const id = idFor(box, ok(box.node([cli, '--urgent', '--', 'digest', '--cwd'])).trim(), 'digest');
   assert.match(text(box.pending(id, 'digest')), /--cwd\n$/);
   for (const fake of ['wontfix:should not archive', 'duplicate:abcd should not archive', 'HEAD', 'path~2']) {
     const result = box.node([cli, '-d', id, '--commit', fake]);
@@ -204,12 +264,12 @@ test('CLI treats flag-like positional bodies literally and restricts the commit 
   }
 });
 
-test('validates code points, actions, literal target syntax and host primitives', async t => {
+test('validates code points, actions and literal target syntax and accepts named entry points', async t => {
   const box = sandbox(t);
-  for (const add of ['中', '🧪'.repeat(600)]) idFrom(await box.feedback({ target, add }));
+  assert.equal(await box.feedback({ target, add: '中' }), '#1');
+  assert.equal(await box.feedback({ target, add: '🧪'.repeat(600) }), '#2');
   await assert.rejects(box.feedback({ target, add: '🧪'.repeat(601) }), /超过 600/);
   for (const args of [{ target: '', add: 'A' }, { target: '../bad', add: 'A' }, { target: 'NUL', add: 'A' },
-    { target: 'MCP:tools/Build.PS1', add: 'A' }, { target: 'functions.exec', add: 'A' },
     { target, add: true }, { target, add: '' }, { target, add: '  ' }, { target, done: [] }, { target, done: null },
     { target, urgent: false }, { target, notify: 1 }, { target, add: 'A', done: [sampleId] },
     { target, notify: true, bind: false }, { target, proof: reason }, { add: 'A' }, { bind: true }]) {
@@ -217,6 +277,9 @@ test('validates code points, actions, literal target syntax and host primitives'
   }
   assert.equal(await box.feedback({}), target + ':2');
   assert.equal(await box.feedback({ target, bind: false }), await box.feedback({ target }));
+  for (const target of ['MCP:tools/render.mjs', 'apply_patch', 'functions.exec']) {
+    assert.equal(await box.feedback({ target, add: 'A' }), '#1');
+  }
 });
 
 test('private exact aliases and roster aliases share canonical queries including older layouts', async t => {
@@ -226,12 +289,12 @@ test('private exact aliases and roster aliases share canonical queries including
   const old = put(path.join(box.root, 'mcp', 'sample-tool-old', 'high', 'legacy.md'),
     '---\nkind: mcp\ncreatedAt: 2026-01-01T00:00:00Z\n---\n旧正文');
   put(box.pending('flat', 'sample-tool'), '旧目录');
-  const fresh = idFrom(await box.feedback({ target: 'MCP:tools/SAMPLE-TOOL-OLD', add: '新单' }));
+  const fresh = idFor(box, await box.feedback({ target: 'MCP:tools/SAMPLE-TOOL-OLD', add: '新单' }));
   assert.equal(await box.feedback({}), target + ':3');
   assert.match(await box.feedback({ target: 'SAMPLE-TOOL' }), /\[legacy\] 旧正文/);
   assert.ok(exists(old));
   assert.ok(exists(box.pending(fresh)));
-  idFrom(await box.feedback({ target: 'sample-tool-other', add: '独立目标' }));
+  assert.equal(await box.feedback({ target: 'sample-tool-other', add: '独立目标' }), '#1');
   assert.ok(exists(path.join(box.root, 'sample-tool-other')));
   json(box.registry, { [target]: { aliases: ['sample-tool'] }, 'SAMPLE-TOOL': {} });
   await assert.rejects(box.feedback({}), /别名冲突/);
@@ -253,6 +316,7 @@ test('alias archive identity drives listing and read-only counts without hiding 
   const distinct = put(box.pending(sampleId, 'other-alias'), '同一份材料');
   assert.equal(await box.feedback({ target }), '[' + sampleId + '] 同一份材料');
   assert.deepEqual(feedbackCounts(box.root), { pending: 1, archived: 1 });
+  assert.deepEqual(feedbackTicketIds(box.root), new Set([target + '/' + sampleId]));
   await assert.rejects(box.feedback({ done: [sampleId], proof: reason }), /归档冲突/);
   assert.ok(exists(distinct) && exists(oldArchive) && exists(secondArchive));
 });
@@ -260,8 +324,8 @@ test('alias archive identity drives listing and read-only counts without hiding 
 test('modern and legacy Markdown keep body and archive receipt independently', async t => {
   const box = sandbox(t);
   const body = '---\nkind: code\n---\n正文';
-  const id = idFrom(await box.feedback({ target, add: body }));
-  assert.equal(await box.feedback({ target }), '[' + id + '] ' + body);
+  const id = idFor(box, await box.feedback({ target, add: body }));
+  assert.equal(await box.feedback({ target }), '[#1] ' + body);
   const original = text(box.pending(id));
   assert.equal(await box.feedback({ done: [id + '.md', target + '/' + id, id.slice(-4)], proof: reason }), '已归档: 1');
   assert.equal(text(box.archived(id)), original);
@@ -479,7 +543,7 @@ test('ordinary adds, list and text proof never probe the simulated client', asyn
   const repo = makeRepo(box.tmp);
   client(box, repo);
   registered(box, repo);
-  const result = idFrom(await box.feedback({ target, add: '普通新单' }, { conversationId: firstId }));
+  const result = idFor(box, await box.feedback({ target, add: '普通新单' }, { conversationId: firstId }));
   assert.equal(await box.feedback({}), target + ':1');
   assert.match(await box.feedback({ target }), /普通新单/);
   assert.equal(await box.feedback({ done: [result], proof: reason }), '已归档: 1');
@@ -649,6 +713,168 @@ test('MCP trusts request metadata, ignores argument injection and never trusts i
   assert.equal(value(single(box, action, firstId)), '已归档: 1');
 });
 
+const turnKey = 'x-codex-turn-metadata';
+
+function workspaceCacheFile(box, host, identity) {
+  const hash = createHash('sha256').update(host + '\0' + identity, 'utf8').digest('hex');
+  return path.join(box.home, '.agents', '.cache', 'agent-easy', 'workspaces', hash + '.json');
+}
+
+function recordCodexTurn(box, fields) {
+  const guard = path.join(skillRoot, 'scripts', 'guard.mjs');
+  const event = { hook_event_name: 'UserPromptSubmit', prompt: 'Hello', ...fields };
+  assert.deepEqual(JSON.parse(ok(box.node([guard, '--event', 'turn', '--host', 'codex'], JSON.stringify(event)))), {});
+}
+
+function assertSource(box, host, meta, project) {
+  box.env.AGENT_FEEDBACK_HOST = host;
+  const args = { target, add: '来源数据 🧪' };
+  const result = reply(box.node([mcp], ndjson(request(1, 'tools/call', { name: 'feedback', arguments: args, _meta: meta }))));
+  assert.equal(result.isError, undefined);
+  const number = value(result);
+  const line = text(box.pending(idFor(box, number))).split('\n', 1)[0];
+  assert.match(line.split(' | ')[0], /^<!-- \d{4}-\d{2}-\d{2}T[\d:.]+Z$/);
+  assert.deepEqual(line.split(' | ').slice(1), [project, host + ' ' + number + ' -->']);
+}
+
+test('MCP source comes from host context and leaves missing or ambiguous workspaces blank', t => {
+  const box = sandbox(t);
+  const [one, two] = ['project-one', 'project-two'].map(name => makeRepo(box.tmp, name));
+  const agy = 'fixture-conversation';
+  const parent = 'fixture-parent';
+  const child = 'fixture-child';
+  const turn = 'fixture-turn';
+  const cache = (host, key, record) => json(workspaceCacheFile(box, host, key), record);
+  const submit = (host, meta, project) => assertSource(box, host, meta, project);
+  cache('agy', agy, { cwd: one, sessionId: agy });
+  submit('agy', { [metaKey]: agy, cwd: two }, 'project-one');
+  submit('agy', { [metaKey]: child }, '来源未提供');
+  cache('agy', agy, { cwd: null, sessionId: agy });
+  submit('agy', { [metaKey]: agy }, '来源未提供');
+  cache('agy', agy, { cwd: one, sessionId: child });
+  submit('agy', { [metaKey]: agy }, '来源未提供');
+  box.env.CLAUDE_PROJECT_DIR = one;
+  submit('claude', { [metaKey]: agy }, 'project-one');
+  box.env.CLAUDE_PROJECT_DIR = 'relative-project';
+  submit('claude', {}, '来源未提供');
+  const parentMeta = { sessionId: parent, threadId: parent };
+  cache('codex', parent, { cwd: one, sessionId: parent });
+  submit('codex', parentMeta, 'project-one');
+  const legacyParent = { cwd: one, sessionId: parent, turnId: turn };
+  cache('codex', parent, legacyParent);
+  submit('codex', parentMeta, '来源未提供');
+  submit('codex', { sessionId: parent }, '来源未提供');
+  submit('codex', { threadId: parent }, '来源未提供');
+  const legacyTurn = { ...parentMeta, [turnKey]: { session_id: parent, thread_id: parent, turn_id: turn } };
+  submit('codex', legacyTurn, '来源未提供');
+  cache('codex', turn, legacyParent);
+  submit('codex', legacyTurn, 'project-one');
+  cache('codex', parent, { cwd: null, sessionId: parent });
+  cache('codex', child, { cwd: two, sessionId: parent, agentId: child, turnId: turn });
+  cache('codex', turn, { cwd: two, sessionId: parent, agentId: child, turnId: turn });
+  submit('codex', { sessionId: parent, threadId: child }, 'project-two');
+  submit('codex', { sessionId: parent, threadId: parent,
+    [turnKey]: { session_id: parent, thread_id: parent, turn_id: turn } }, 'project-two');
+  submit('codex', { sessionId: parent, threadId: child,
+    [turnKey]: { session_id: parent, thread_id: parent, turn_id: turn } }, '来源未提供');
+  submit('codex', { sessionId: parent, threadId: parent }, '来源未提供');
+  submit('codex', { sessionId: parent, threadId: child, turnId: 'older-turn' }, '来源未提供');
+  cache('codex', turn, { cwd: one, sessionId: parent, agentId: child, turnId: turn });
+  submit('codex', { sessionId: parent, threadId: child, turnId: turn }, '来源未提供');
+  box.env.AGENT_FEEDBACK_PROJECT = 'integration-project';
+  submit('codex', {}, 'integration-project');
+  delete box.env.AGENT_FEEDBACK_PROJECT;
+  const before = feedbackCounts(box.root);
+  const rejected = single(box, { target, add: '无效入口', cwd: one }, agy);
+  assert.equal(rejected.isError, true);
+  assert.deepEqual(feedbackCounts(box.root), before);
+  assert.ok(!exists(box.log));
+  assert.deepEqual(box.sends(), []);
+  const cliNumber = ok(box.node([cli, '--cwd', two, target, 'CLI 来源'])).trim();
+  assert.match(text(box.pending(idFor(box, cliNumber))), / \| project-two \| codex #\d+ -->/);
+});
+
+function assertFirstChildSources(box, { sessionId, agentId, turnId }) {
+  const parentFile = workspaceCacheFile(box, 'codex', sessionId);
+  const parentRecord = fromJson(parentFile);
+  const parentMeta = { sessionId, threadId: sessionId };
+  const childMeta = { sessionId, threadId: agentId };
+  const exactTurn = { ...parentMeta, [turnKey]: { session_id: sessionId, thread_id: sessionId, turn_id: turnId } };
+  assertSource(box, 'codex', parentMeta, '来源未提供');
+  assertSource(box, 'codex', { sessionId }, '来源未提供');
+  assertSource(box, 'codex', { threadId: sessionId }, '来源未提供');
+  assertSource(box, 'codex', childMeta, 'child-project');
+  assertSource(box, 'codex', { ...parentMeta, agentId }, 'child-project');
+  assertSource(box, 'codex', exactTurn, 'child-project');
+
+  json(workspaceCacheFile(box, 'codex', turnId), { cwd: null, sessionId });
+  assertSource(box, 'codex', exactTurn, '来源未提供');
+  assertSource(box, 'codex', { ...childMeta, turnId }, '来源未提供');
+  fs.unlinkSync(workspaceCacheFile(box, 'codex', agentId));
+  assertSource(box, 'codex', childMeta, '来源未提供');
+  assert.deepEqual(fromJson(parentFile), parentRecord);
+}
+
+test('Codex guard pins the parent slot on the first child and preserves exact MCP sources', t => {
+  const box = sandbox(t);
+  const cwd = makeRepo(box.tmp, 'child-project');
+  const sessionId = 'fixture-parent';
+  const agentId = 'fixture-child';
+  const turnId = 'fixture-child-turn';
+  recordCodexTurn(box, { session_id: sessionId, agent_id: agentId, turn_id: turnId, cwd });
+  const childRecord = { cwd, sessionId, agentId, turnId };
+  assert.deepEqual(fromJson(workspaceCacheFile(box, 'codex', sessionId)), { cwd: null, sessionId });
+  assert.deepEqual(fromJson(workspaceCacheFile(box, 'codex', agentId)), childRecord);
+  assert.deepEqual(fromJson(workspaceCacheFile(box, 'codex', turnId)), childRecord);
+  assertFirstChildSources(box, childRecord);
+});
+
+test('Codex MCP rejects a parent-only lookup of a first-child record in a legacy parent slot', t => {
+  const box = sandbox(t);
+  const cwd = makeRepo(box.tmp, 'child-project');
+  const sessionId = 'fixture-parent';
+  const agentId = 'fixture-child';
+  const turnId = 'fixture-child-turn';
+  const legacyRecord = { cwd, sessionId, agentId, turnId };
+  for (const identity of [sessionId, agentId, turnId]) {
+    json(workspaceCacheFile(box, 'codex', identity), legacyRecord);
+  }
+  assertFirstChildSources(box, legacyRecord);
+});
+
+test('Codex guard keeps same-root parent sources and scopes different roots to exact MCP turns', t => {
+  const box = sandbox(t);
+  const sessionId = 'fixture-shared-parent';
+  const [one, two] = ['first-root', 'second-root'].map(name => makeRepo(box.tmp, name));
+  const [firstTurn, secondTurn, crossRootTurn] = ['fixture-first-turn', 'fixture-second-turn', 'fixture-cross-root-turn'];
+  const parentFile = workspaceCacheFile(box, 'codex', sessionId);
+  const meta = { sessionId, threadId: sessionId };
+  const atTurn = turnId => ({ ...meta, [turnKey]: { session_id: sessionId, thread_id: sessionId, turn_id: turnId } });
+  recordCodexTurn(box, { session_id: sessionId, turn_id: firstTurn, cwd: one });
+  assertSource(box, 'codex', meta, 'first-root');
+  assertSource(box, 'codex', { sessionId }, 'first-root');
+  assertSource(box, 'codex', { threadId: sessionId }, 'first-root');
+  assert.deepEqual(fromJson(parentFile), { cwd: one, sessionId });
+  recordCodexTurn(box, { session_id: sessionId, turn_id: secondTurn, cwd: one });
+  assertSource(box, 'codex', meta, 'first-root');
+  assert.deepEqual(fromJson(parentFile), { cwd: one, sessionId });
+
+  recordCodexTurn(box, { session_id: sessionId, turn_id: crossRootTurn, cwd: two });
+  assert.deepEqual(fromJson(parentFile), { cwd: null, sessionId });
+  assert.deepEqual(fromJson(workspaceCacheFile(box, 'codex', firstTurn)), { cwd: one, sessionId, turnId: firstTurn });
+  assert.deepEqual(fromJson(workspaceCacheFile(box, 'codex', secondTurn)), { cwd: one, sessionId, turnId: secondTurn });
+  assert.deepEqual(fromJson(workspaceCacheFile(box, 'codex', crossRootTurn)),
+    { cwd: two, sessionId, turnId: crossRootTurn });
+  assertSource(box, 'codex', meta, '来源未提供');
+  assertSource(box, 'codex', { sessionId }, '来源未提供');
+  assertSource(box, 'codex', { threadId: sessionId }, '来源未提供');
+  assertSource(box, 'codex', atTurn(firstTurn), 'first-root');
+  assertSource(box, 'codex', atTurn(secondTurn), 'first-root');
+  assertSource(box, 'codex', atTurn(crossRootTurn), 'second-root');
+  assertSource(box, 'codex', { ...atTurn(crossRootTurn), turnId: firstTurn }, '来源未提供');
+  assertSource(box, 'codex', { ...atTurn(firstTurn), sessionId: 'fixture-other-parent' }, '来源未提供');
+});
+
 test('rejects cross-repository batches and non-commit Git objects without touching pending tickets', async t => {
   const box = sandbox(t);
   const repo = makeRepo(box.tmp);
@@ -785,6 +1011,56 @@ test('audit reads both source worktrees, applies age or full closure, and keeps 
   assert.ok(!exists(box.registry) && !exists(path.join(linked, 'clean')));
 });
 
+test('legacy audit and explicit sheet cleanup reject linked archives and malformed associations in an override inbox', t => {
+  const box = sandbox(t);
+  const repo = makeRepo(box.tmp);
+  client(box, repo);
+  const override = path.join(box.tmp, 'inbox override');
+  box.env.AGENT_FEEDBACK_DIR = override;
+  const outsideTarget = 'other-project';
+  const outsideId = '20200101-000001-a1b2';
+  const outside = put(path.join(box.home, '.agents', 'feedback', '.done', outsideTarget, outsideId + '.md'), '其他箱归档');
+  const linkedArchive = path.join(override, '.done', outsideTarget);
+  fs.mkdirSync(path.dirname(linkedArchive), { recursive: true });
+  fs.symlinkSync(path.dirname(outside), linkedArchive, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    const full = target + '/' + sampleId;
+    const mixed = sheetFile(repo, 'fake-archive.md', firstId, [full, outsideTarget + '/' + outsideId]);
+    const short = sheetFile(repo, 'short-tail.md', firstId, [full, target + '/abcd']);
+    const repeated = sheetFile(repo, 'duplicate-field.md', firstId, [full]);
+    fs.appendFileSync(repeated.file, '关联反馈：' + full + '\n');
+    const valid = sheetFile(repo, 'valid-override.md', firstId, [full]);
+    const age = new Date(Date.now() - 9 * 86400000);
+    for (const sheet of [mixed, short, repeated]) fs.utimesSync(sheet.file, age, age);
+    const before = [mixed, short, repeated].map(sheet => text(sheet.file));
+    put(path.join(override, target, sampleId + '.md'), '指定箱待办');
+    const auditCli = () => ok(box.node([cli, 'audit', '7', '--cwd', repo])).trim();
+    const first = auditCli();
+    assert.match(first, /fake-archive\.md .*已归档 0\/2/);
+    assert.match(first, /short-tail\.md .*关联格式无效/);
+    assert.match(first, /duplicate-field\.md .*关联格式无效/);
+    assert.doesNotMatch(first, /valid-override\.md/);
+    for (const sheet of [mixed, short, repeated]) {
+      const result = single(box, { done: [sampleId], proof: reason, sheet: sheet.relative }, firstId);
+      assert.equal(value(result), '已归档: 1');
+    }
+    assert.deepEqual([mixed, short, repeated].map(sheet => text(sheet.file)), before);
+    assert.ok(!exists(path.join(repo, 'clean')));
+    const closed = auditCli();
+    assert.match(closed, /fake-archive\.md .*已归档 1\/2/);
+    assert.match(closed, /short-tail\.md .*关联格式无效/);
+    assert.match(closed, /duplicate-field\.md .*关联格式无效/);
+    assert.match(closed, /valid-override\.md .*已归档 1\/1/);
+    assert.equal(value(single(box, { done: [sampleId], proof: reason, sheet: valid.relative }, firstId)), '已归档: 1');
+    assert.ok(!exists(valid.file));
+    assert.equal(text(path.join(override, '.done', target, sampleId + '.md')), '指定箱待办');
+    assert.equal(text(outside), '其他箱归档');
+    assert.deepEqual([mixed, short, repeated].map(sheet => text(sheet.file)), before);
+  } finally {
+    fs.unlinkSync(linkedArchive);
+  }
+});
+
 test('bind verifies exact pinned request, can rebind, and respects the configured repository and keywords', t => {
   const box = sandbox(t);
   const repo = makeRepo(box.tmp);
@@ -834,7 +1110,7 @@ test('optional bridge absence keeps inbox, digest fallback and registered proof 
   const box = sandbox(t);
   const repo = makeRepo(box.tmp);
   registered(box, repo);
-  const id = idFrom(await box.feedback({ target, add: '紧急但本地可用', urgent: true }));
+  const id = idFor(box, await box.feedback({ target, add: '紧急但本地可用', urgent: true }));
   assert.equal(await box.feedback({ target, notify: true }), '待办：1');
   assert.equal(await box.feedback({ done: [id], proof: git(repo, 'rev-parse', 'HEAD') }), '已归档: 1');
   assert.equal(await box.feedback({ target, notify: true }), '无新增待办');
@@ -977,7 +1253,7 @@ test('Sidecar-only discovery closes at 1900 and leaves urgent feedback in the in
   registered(box, repo);
   const ipc = sidecarClient(box, repo, { items: sidecarRows(1900, app(secondId)) });
   const before = text(box.registry);
-  const id = idFrom(await box.feedback({ target, add: '紧急单留箱', urgent: true }));
+  const id = idFor(box, await box.feedback({ target, add: '紧急单留箱', urgent: true }));
   assert.ok(exists(box.pending(id)));
   assert.equal(await box.feedback({ target, notify: true }), '待办：1');
   assert.equal(box.node([cli, '--cwd', repo, 'bind', target]).status, 1);
@@ -1053,8 +1329,8 @@ test('stale, unpinned, ambiguous, malformed, unavailable and self windows never 
   }
 });
 
-function asyncCli(box, t, args) {
-  const child = spawn(process.execPath, [cli, ...args], { cwd: box.tmp, env: box.env,
+function asyncCli(box, t, args, nodeArgs = []) {
+  const child = spawn(process.execPath, [...nodeArgs, cli, ...args], { cwd: box.tmp, env: box.env,
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 });
   t.after(() => { if (child.exitCode === null) child.kill(); });
   let stdout = '';
@@ -1066,6 +1342,254 @@ function asyncCli(box, t, args) {
   });
   return { child, result };
 }
+
+function addFault(fs, path, kind, ticketPrefix, seqDir, marker) {
+  const { openSync, writeSync, fsyncSync, writeFileSync, renameSync, linkSync } = fs;
+  const failure = () => Object.assign(new Error('fixture I/O failure'), { code: 'EIO' });
+  const isTemp = file => typeof file === 'string' && path.basename(file).startsWith(ticketPrefix);
+  const isBook = file => typeof file === 'string' && path.basename(path.dirname(file)) === seqDir;
+  const pauseForKill = () => {
+    writeFileSync(marker, 'ready');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+    throw new Error('fixture did not terminate the writer');
+  };
+  let ticketFd;
+  let partial = false;
+  fs.openSync = (file, ...args) => {
+    const fd = openSync(file, ...args);
+    if (isTemp(file)) ticketFd = fd;
+    return fd;
+  };
+  fs.writeSync = (fd, bytes, offset, length, ...rest) => {
+    if (fd !== ticketFd || !['short', 'partial-eio', 'zero'].includes(kind)) {
+      return writeSync(fd, bytes, offset, length, ...rest);
+    }
+    if (partial && kind === 'partial-eio') throw failure();
+    if (partial && kind === 'zero') return 0;
+    partial = true;
+    return writeSync(fd, bytes, offset, Math.min(length, 7), ...rest);
+  };
+  fs.fsyncSync = fd => {
+    if (fd === ticketFd && kind === 'flush') throw failure();
+    return fsyncSync(fd);
+  };
+  fs.writeFileSync = (file, data, options) => {
+    if (kind === 'book-crash' && isBook(file)) {
+      writeFileSync(file, data.slice(0, 7), options);
+      pauseForKill();
+    }
+    return writeFileSync(file, data, options);
+  };
+  fs.renameSync = (source, dest) => {
+    if (kind === 'book-rename' && isBook(dest)) throw failure();
+    return renameSync(source, dest);
+  };
+  fs.linkSync = (source, dest) => {
+    if (isTemp(source)) {
+      if (kind === 'link-eio') throw failure();
+      if (kind === 'link-exists') writeFileSync(dest, '存量同名文件', { flag: 'wx' });
+      if (kind === 'before-link') pauseForKill();
+    }
+    linkSync(source, dest);
+    if (isTemp(source) && kind === 'after-link') pauseForKill();
+  };
+}
+
+function addFaultPreload(box, kind) {
+  const marker = path.join(box.tmp, 'writer-ready');
+  const args = [kind, feedbackTempPrefix, sequenceDirectory, marker].map(value => JSON.stringify(value)).join(', ');
+  const preload = put(path.join(box.tmp, 'inject.mjs'),
+    "import fs from 'node:fs';\nimport path from 'node:path';\n(" + addFault.toString() + ')(fs, path, ' + args + ');\n');
+  return { marker, nodeArgs: ['--import', pathToFileURL(preload).href] };
+}
+
+test('new tickets publish only a complete file and only spend a number after the book rename', async t => {
+  for (const kind of ['partial-eio', 'zero', 'short', 'flush', 'book-rename', 'link-eio', 'link-exists']) {
+    await t.test(kind, async t => {
+      const box = sandbox(t);
+      const originalId = idFor(box, await box.feedback({ target, add: '原票' }));
+      const before = text(sequenceFile(box));
+      const { nodeArgs } = addFaultPreload(box, kind);
+      const body = '新票含多字节和换行 🧪\n第二行';
+      const result = box.node([...nodeArgs, cli, target, body]);
+      const dir = path.dirname(box.pending(originalId));
+      assert.ok(!fs.readdirSync(dir).some(name => name.startsWith(feedbackTempPrefix)));
+      assert.deepEqual(fs.readdirSync(path.dirname(sequenceFile(box))), [path.basename(sequenceFile(box))]);
+      assert.match(text(box.pending(originalId)), / #1 -->\n原票\n$/);
+      if (kind === 'short') {
+        const id = idFor(box, ok(result).trim());
+        assert.equal(result.stdout, '#2\n');
+        assert.equal(text(box.pending(id)).split('\n').slice(1).join('\n'), body + '\n');
+        assert.deepEqual(feedbackCounts(box.root), { pending: 2, archived: 0 });
+        return;
+      }
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, kind === 'link-exists' ? /EEXIST/ : /EIO/);
+      const spent = kind.startsWith('link-');
+      if (spent) {
+        const book = fromJson(sequenceFile(box));
+        assert.equal(book.next, 3);
+        assert.equal(book.map['1'], originalId);
+        const file = box.pending(book.map['2']);
+        if (kind === 'link-exists') assert.equal(text(file), '存量同名文件');
+        else assert.ok(!exists(file));
+        await assert.rejects(box.feedback({ target, done: ['#2'], proof: reason }), /找不到单号/);
+      } else {
+        assert.equal(text(sequenceFile(box)), before);
+      }
+      assert.deepEqual(feedbackCounts(box.root), { pending: kind === 'link-exists' ? 2 : 1, archived: 0 });
+      assert.equal(await box.feedback({ target, add: '重试' }), spent ? '#3' : '#2');
+    });
+  }
+});
+
+test('killing an add at each publication boundary exposes only complete tickets to readers', async t => {
+  for (const kind of ['book-crash', 'before-link', 'after-link']) {
+    await t.test(kind, async t => {
+      const box = sandbox(t);
+      const first = idFor(box, await box.feedback({ target, add: '原票' }));
+      const before = text(sequenceFile(box));
+      const { marker, nodeArgs } = addFaultPreload(box, kind);
+      const body = '整张新票 🧪\n第二行';
+      const writer = asyncCli(box, t, [target, body], nodeArgs);
+      const published = kind === 'after-link';
+      try {
+        for (let i = 0; i < 400 && !exists(marker) && writer.child.exitCode === null; i += 1) await delay(10);
+        assert.ok(exists(marker), 'writer reached ' + kind);
+        assert.deepEqual(feedbackCounts(box.root), { pending: published ? 2 : 1, archived: 0 });
+        const result = await box.feedback({ target });
+        assert.ok(result.includes('[#1] 原票'));
+        assert.equal(result.includes('[#2] ' + body), published);
+      } finally {
+        writer.child.kill('SIGKILL');
+        await writer.result;
+      }
+      assert.ok(fs.readdirSync(path.dirname(box.pending(first))).some(name => name.startsWith(feedbackTempPrefix)));
+      if (kind === 'book-crash') {
+        assert.equal(text(sequenceFile(box)), before);
+        const files = fs.readdirSync(path.dirname(sequenceFile(box)));
+        assert.equal(files.filter(name => /^\.[0-9a-f-]{36}\.tmp$/.test(name)).length, 1);
+      } else {
+        const book = fromJson(sequenceFile(box));
+        assert.equal(book.next, 3);
+        assert.equal(exists(box.pending(book.map['2'])), published);
+      }
+      const expectedIds = new Set([target + '/' + first]);
+      if (published) expectedIds.add(target + '/' + idFor(box, '#2'));
+      assert.deepEqual(feedbackTicketIds(box.root), expectedIds);
+      if (published) {
+        assert.equal(ok(box.node([cli, '-d', target + '/#2', '--wontfix', '凭据'])), '已归档: 1\n');
+        const id = idFor(box, '#2');
+        assert.equal(text(box.archived(id)).split('\n').slice(1).join('\n'), body + '\n');
+      }
+      assert.equal(await box.feedback({ target, add: '中断后新增' }), kind === 'book-crash' ? '#2' : '#3');
+    });
+  }
+});
+
+test('32 processes share one sequence across aliases and closing all tickets preserves the watermark', { timeout: 60000 }, async t => {
+  const box = sandbox(t);
+  const alias = 'alternate';
+  const other = 'another-target';
+  json(box.registry, { [target]: { aliases: [alias] } });
+  const writers = Array.from({ length: 32 }, (_, i) =>
+    asyncCli(box, t, [i % 2 === 0 ? target : alias, '并行单 ' + i]).result);
+  const results = (await Promise.all(writers)).map(result => ok(result).trim());
+  assert.deepEqual(results.map(number => Number(number.slice(1))).sort((a, b) => a - b),
+    Array.from({ length: 32 }, (_, i) => i + 1));
+  const book = fromJson(sequenceFile(box));
+  assert.equal(book.next, 33);
+  assert.equal(new Set(Object.values(book.map)).size, 32);
+  assert.ok(!exists(sequenceFile(box, alias)));
+  assert.equal(ok(box.node([cli, other, '另一目标'])), '#1\n');
+  assert.equal(fromJson(sequenceFile(box, other)).next, 2);
+  assert.equal(ok(box.node([cli, '-d', ...results.map(number => alias + '/' + number),
+    '--wontfix', '验证连续编号'])), '已归档: 32\n');
+  assert.equal(ok(box.node([cli, target])), '无待办反馈\n');
+  assert.equal(ok(box.node([cli, other])), '[#1] 另一目标\n');
+  assert.equal(ok(box.node([cli, alias, '新进程继续'])), '#33\n');
+  const legacy = legacyIdFrom(ok(box.node([cli, 'submit', '--name', target, '--content', '用旧命令'])).trim());
+  assert.equal(idFor(box, '#34'), legacy);
+  assert.match(ok(box.node([cli, 'list', '--name', target])), new RegExp('\\[' + legacy + '\\] 用旧命令'));
+  assert.equal(ok(box.node([cli, target, '继续'])), '#35\n');
+});
+
+test('#1000 selects its target book and bare 1000 keeps resolving the historical suffix', async t => {
+  const box = sandbox(t);
+  const older = '20240101-100000-1000';
+  const suffixed = '20240101-100001-1000-2';
+  const other = 'other-item';
+  put(box.pending(older), '<!-- 2024-01-01T10:00:00Z | 旧项目 | cli -->\n恢复分页符。\n');
+  json(sequenceFile(box), { next: 1000, map: {} });
+  const random = t.mock.method(crypto, 'randomBytes', () => Buffer.from('a1b2', 'hex'));
+  try {
+    assert.equal(await box.feedback({ target, add: '预览漏掉末页，请包含末页。' }), '#1000');
+  } finally {
+    random.mock.restore();
+  }
+  assert.equal(value(single(box, { target })), '[#1000] 预览漏掉末页，请包含末页。\n\n[' + older + '] 恢复分页符。');
+  const current = idFor(box, '#1000');
+  const missing = single(box, { done: ['#1000'], proof: reason });
+  assert.equal(missing.isError, true);
+  assert.equal(value(missing), '短号缺少目标，请填写 target 或使用 目标/#1');
+  assert.equal(ok(box.node([cli, '-d', '1000', '--wontfix', '旧尾号'])), '已归档: 1\n');
+  assert.ok(exists(box.archived(older)) && exists(box.pending(current)));
+  put(box.pending(suffixed), '同尾历史单');
+  await assert.rejects(box.feedback({ done: ['1000'], proof: reason }), /有重名/);
+  assert.ok(exists(box.pending(suffixed)));
+  assert.equal(await box.feedback({ target, add: '重复单' }), '#1001');
+  const duplicateId = idFor(box, '#1001');
+  assert.equal(await box.feedback({ done: [target + '/#1001'], proof: 'duplicate:#1000 正文一致' }), '已归档: 1');
+  assert.equal(fromJson(box.receipt(duplicateId)).proof.reference, target + '/' + current);
+  assert.equal(await box.feedback({ target: other, add: '外部重复单' }), '#1');
+  const cross = { done: [other + '/#1'], proof: 'duplicate:' + target + '/#1000 正文一致' };
+  assert.equal(await box.feedback(cross), '已归档: 1');
+  assert.equal(fromJson(box.receipt(idFor(box, '#1', other), other)).proof.reference, target + '/' + current);
+  assert.equal(await box.feedback(cross), '已归档: 1');
+  await assert.rejects(box.feedback({ ...cross, proof: 'duplicate:' + target + '/#1000 其他依据' }), /归档冲突/);
+  assert.equal(value(single(box, { target, done: ['#1000', suffixed], proof: reason })), '已归档: 2');
+});
+
+test('merging aliases preserves past numbering and ambiguous shorts cannot archive any part of a batch', async t => {
+  const box = sandbox(t);
+  const alias = 'merged-target';
+  let suffix = 0;
+  const random = t.mock.method(crypto, 'randomBytes', () => Buffer.from([0, ++suffix]));
+  let left, right;
+  try {
+    left = idFor(box, await box.feedback({ target, add: '同一正文' }));
+    right = idFor(box, await box.feedback({ target: alias, add: '同一正文' }), alias);
+  } finally {
+    random.mock.restore();
+  }
+  json(box.registry, { [target]: { aliases: [alias] } });
+  const next = idFor(box, await box.feedback({ target: alias, add: '合并后继续' }));
+  assert.equal(fromJson(sequenceFile(box)).map['2'], next);
+  assert.equal(fromJson(sequenceFile(box, alias)).map['1'], right);
+  await assert.rejects(box.feedback({ done: [alias + '/#2', target + '/#1'], proof: reason }), /有歧义.*完整单号/);
+  assert.ok(exists(box.pending(left)) && exists(box.pending(right, alias)) && exists(box.pending(next)));
+  assert.ok(!exists(path.join(box.root, '.done')));
+  assert.equal(await box.feedback({ done: [target + '/' + left], proof: reason }), '已归档: 1');
+  await assert.rejects(box.feedback({ target, done: ['#1'], proof: reason }), /有歧义/);
+});
+
+test('short lookup groups hard links but rejects independent copies of the same historical identifier', async t => {
+  const box = sandbox(t);
+  const alias = 'old-target';
+  json(box.registry, { [target]: { aliases: [alias] } });
+  const id = idFor(box, await box.feedback({ target, add: '同一正文' }));
+  const original = box.pending(id);
+  const linked = box.pending(id, alias);
+  fs.mkdirSync(path.dirname(linked));
+  fs.linkSync(original, linked);
+  const args = { target, done: ['#1'], proof: reason };
+  assert.equal(await box.feedback(args), '已归档: 1');
+  if (exists(linked)) fs.unlinkSync(linked);
+  fs.copyFileSync(box.archived(id), linked);
+  await assert.rejects(box.feedback(args), /有歧义/);
+  assert.equal(text(linked), text(box.archived(id)));
+});
 
 test('parallel archive requests converge on the same unchanged Markdown and one receipt', async t => {
   const box = sandbox(t);
@@ -1100,7 +1624,7 @@ test('cross-process urgent and digest reserve once, normalize duplicates and hid
   const issue = '恢复表头';
   const urgent = [unsafe + '\r\n' + issue, '  ' + unsafe + '\n' + issue + '  ', '另一处阻断'];
   const writers = urgent.map(body => asyncCli(box, t, ['--urgent', target, body]).result);
-  for (const result of await Promise.all(writers)) idFrom(ok(result).trim());
+  for (const result of await Promise.all(writers)) idFor(box, ok(result).trim());
   const first = box.sends();
   assert.equal(first.length, 1);
   assert.doesNotMatch(first[0].text, /synthetic|pageToken|test-app-window/i);
@@ -1199,12 +1723,12 @@ test('unknown urgent IPC receipt excludes only that ticket from digest while coo
   assert.doesNotMatch(request.params.text, /private\.txt|参考：/);
   assert.match(request.params.text, /仍可复现场景/);
   json(path.join(ipc, request.id + '.res.json'), { ok: false, error: '模拟未知回执' });
-  const unknownId = idFrom(ok(await urgent.result).trim());
+  const unknownId = idFor(box, ok(await urgent.result).trim());
   assert.ok(exists(box.pending(unknownId)));
   assert.equal(ok(box.node([cli, 'digest', target])).trim(), '无新增待办');
   assert.deepEqual(fs.readdirSync(ipc), ['host.json']);
   fs.unlinkSync(path.join(ipc, 'host.json'));
-  const eligible = idFrom(ok(box.node([cli, '--urgent', target, '冷却中的新增项'])).trim());
+  const eligible = idFor(box, ok(box.node([cli, '--urgent', target, '冷却中的新增项'])).trim());
   assert.deepEqual(box.sends(), []);
   assert.equal(ok(box.node([cli, 'digest', target])).trim(), '已汇总：1');
   assert.deepEqual(fromJson(box.registry)[target].lastDigest.ticketIds, [eligible]);

@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 // Stdio JSON-RPC with Content-Length framing and newline-delimited JSON.
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MAX_ADD_LENGTH, PACKAGE_VERSION, feedback, submitLegacyFeedback } from './core.mjs';
+import { MAX_ADD_LENGTH, PACKAGE_VERSION, feedback, resolveHomeDir, submitLegacyFeedback } from './core.mjs';
+import { readJson } from './registry.mjs';
 
 export const TARGET_DESCRIPTION = 'Skill、插件或项目名';
+const agyConversation = 'antigravity.google/conversation_id';
 
 export const MCP_TOOLS = Object.freeze([
   {
@@ -16,13 +19,16 @@ export const MCP_TOOLS = Object.freeze([
       properties: {
         target: { type: 'string', description: TARGET_DESCRIPTION },
         add: { type: 'string', minLength: 1, maxLength: MAX_ADD_LENGTH, description: '问题与改法，须有 target' },
-        done: { type: 'array', minItems: 1, items: { type: 'string' }, description: '反馈单号列表' },
+        done: { type: 'array', minItems: 1, items: { type: 'string' },
+          description: '#短号须有目标，也可用目标/#短号、完整单号或唯一四位尾号' },
         urgent: { type: 'boolean', description: '仅随 add，用于当前阻断' },
         bind: { type: 'boolean', description: '仅与 target 同传' },
         notify: { type: 'boolean', description: '仅与 target 同传' },
         proof: { type: 'string', minLength: 1, description: '随 done：已验证提交号，或 duplicate:<单号> <依据> / wontfix:<依据>' },
-        sheet: { type: 'string', description: '可选，随 done：本会话关联变更单仓内路径' },
+        sheet: { type: 'string', description: '可选，仅随 done 清理本会话关联的历史变更单' },
       },
+      dependentRequired: { add: ['target'], done: ['proof'], sheet: ['done'], proof: ['done'],
+        urgent: ['add'], bind: ['target'], notify: ['target'] },
     },
   },
 ]);
@@ -31,8 +37,70 @@ function textResult(value) {
   return { content: [{ type: 'text', text: value }] };
 }
 
-export async function handleMcpToolCall(toolName, args = {}, env = process.env, conversationId) {
+const isIdentity = value => typeof value === 'string' && value.trim() && !value.includes('\0');
+const absoluteDirectory = value => typeof value === 'string' && path.isAbsolute(value);
+
+function readWorkspace(env, host, identity) {
+  const hash = createHash('sha256').update(host + '\0' + identity).digest('hex');
+  try {
+    return readJson(path.join(resolveHomeDir(undefined, env), '.agents', '.cache', 'agent-easy', 'workspaces', hash + '.json'));
+  } catch {
+    // Missing or unusable source data does not prevent inbox intake.
+  }
+}
+
+function sourceDirectory(env, host, meta) {
+  if (env.AGENT_FEEDBACK_PROJECT) return;
+  if (host === 'claude') return absoluteDirectory(env.CLAUDE_PROJECT_DIR) ? env.CLAUDE_PROJECT_DIR : undefined;
+  if (host === 'agy') {
+    const identity = meta?.[agyConversation];
+    if (!isIdentity(identity)) return;
+    const record = readWorkspace(env, host, identity);
+    if (record?.sessionId === identity && absoluteDirectory(record.cwd)) return record.cwd;
+  }
+  if (host === 'codex') {
+    const turnMeta = meta?.['x-codex-turn-metadata'];
+    const candidates = [
+      [meta?.sessionId, turnMeta?.session_id],
+      [meta?.threadId, turnMeta?.thread_id],
+      [meta?.agentId, turnMeta?.agent_id],
+      [meta?.turnId, turnMeta?.turn_id],
+    ].map(pair => [...new Set(pair.filter(isIdentity))]);
+    if (candidates.some(pair => pair.length > 1)) return;
+    const [session, thread, reportedAgent, turn] = candidates.map(([value]) => value);
+    const agent = reportedAgent === session ? undefined : reportedAgent;
+    const identity = turn ?? agent ?? thread ?? session;
+    if (!identity) return;
+    const record = readWorkspace(env, host, identity);
+    if (!absoluteDirectory(record?.cwd) || !isIdentity(record.sessionId) ||
+        (session && record.sessionId !== session) ||
+        (thread && ![record.sessionId, record.agentId].includes(thread)) ||
+        (agent && record.agentId !== agent)) return;
+    if (turn) {
+      if (record.turnId !== turn) return;
+      const child = agent ?? (thread === record.agentId ? thread : undefined);
+      if (child) {
+        const other = readWorkspace(env, host, child);
+        if (other?.turnId === turn && (other.sessionId !== record.sessionId ||
+            other.agentId !== record.agentId || other.cwd !== record.cwd)) return;
+      }
+    } else if (identity !== (record.agentId ?? record.sessionId) || (!record.agentId && record.turnId)) {
+      // A parent-only call cannot claim a record written for a child or a particular turn.
+      return;
+    }
+    return record.cwd;
+  }
+}
+
+export async function handleMcpToolCall(toolName, args = {}, env = process.env, metadata) {
+  const configuredHost = env.AGENT_FEEDBACK_HOST?.toLowerCase();
+  const host = configuredHost === 'antigravity' ? 'agy' : configuredHost;
+  const meta = typeof metadata === 'string' ? { [agyConversation]: metadata } : metadata;
+  const conversationId = host === 'claude' || host === 'codex' ? undefined : meta?.[agyConversation];
   const options = { env, mode: 'mcp', conversationId };
+  if (toolName === 'feedback_submit' || (toolName === 'feedback' && typeof args?.add === 'string')) {
+    options.sourceCwd = sourceDirectory(env, host, meta);
+  }
   if (toolName === 'feedback_submit') return textResult(await submitLegacyFeedback(args ?? {}, options));
   if (toolName === 'feedback_list') {
     return textResult(await feedback(args?.name === undefined ? {} : { target: args.name }, { ...options, legacy: true }));
@@ -91,8 +159,7 @@ export function startMcpServer({
 
     if (msg.method === 'tools/call') {
       try {
-        const conversationId = msg.params?._meta?.["antigravity.google/conversation_id"];
-        const result = await handleMcpToolCall(msg.params?.name, msg.params?.arguments, env, conversationId);
+        const result = await handleMcpToolCall(msg.params?.name, msg.params?.arguments, env, msg.params?._meta);
         writeFrame({ jsonrpc: '2.0', id: msg.id, result }, framing);
       } catch (err) {
         writeFrame(

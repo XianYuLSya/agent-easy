@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { isObject, readObject } from './install-files.mjs';
+import { guardEventFlag, guardEvents, guardHostFlag } from '../src/layout.mjs';
 
 export const service = 'agent-feedback';
 export const guard = 'agent-easy-guard';
@@ -17,11 +18,21 @@ export function section(value, label) {
   return value;
 }
 
-export function updateMcp(file, server) {
+export function updateMcp(file, server, agyLegacy) {
   const config = readObject(file);
   const servers = section(config.mcpServers, 'mcpServers');
   const flat = config.mcpServers === undefined && (Object.hasOwn(config, service) || Object.values(config).some(value =>
     isObject(value) && (typeof value.command === 'string' || typeof value.url === 'string')));
+  if (server && agyLegacy !== undefined) {
+    const previous = section((config.mcpServers ?? config)[service], service);
+    const legacy = section((agyLegacy.mcpServers ?? agyLegacy)[service], service);
+    const previousTools = section(previous.tools, 'tools');
+    const legacyTools = section(legacy.tools, 'tools');
+    const feedback = { ...section(legacyTools.feedback, 'tools.feedback'), ...section(previousTools.feedback, 'tools.feedback') };
+    server = { ...legacy, ...previous, ...server,
+      env: { ...section(legacy.env, 'env'), ...section(previous.env, 'env'), ...server.env },
+      tools: { ...legacyTools, ...previousTools, feedback: { ...feedback, eager: feedback.eager ?? true } } };
+  }
   if (flat && server) config[service] = server;
   else {
     delete config[service];
@@ -40,11 +51,14 @@ export function ownsHook(command, { host, kind = 'guard', home, roots = [], regi
   const launcher = path.posix.basename(key(tokens[0] ?? ''));
   if (kind === 'guard') {
     if (!/^node(?:\.exe)?$/i.test(launcher)) return false;
-    const event = tokens[2] === '--event' && ['turn', 'pre-tool'].includes(tokens[3]);
+    const event = tokens[2] === guardEventFlag && guardEvents.includes(tokens[3]);
     const script = tokens[1] ?? '';
     const entry = key(script);
     if (!event) return false;
-    if (host !== 'agy') return tokens.length === 4 && path.isAbsolute(script) && roots.some(file => entry === key(file));
+    if (host !== 'agy') {
+      const nativeArgs = tokens.length === 4 || (tokens.length === 6 && tokens[4] === guardHostFlag && tokens[5] === host);
+      return nativeArgs && path.isAbsolute(script) && roots.some(file => entry === key(file));
+    }
     const agyArgs = tokens.length === 4 || (tokens[4] === '--antigravity' &&
       (tokens.length === 5 || (tokens.length === 7 && tokens[5] === '--version' && /^version-[a-f0-9-]+$/.test(tokens[6]))));
     return agyArgs && (/^(?:\.\/)?hooks\/guard-runner\.mjs$/.test(entry) ||
@@ -92,11 +106,12 @@ export function updateHooks(config, wanted, owns, events) {
   return config;
 }
 
-export function nativeHooks(commands) {
+export function nativeHooks(host, commands) {
   if (!commands) return {};
   return {
-    UserPromptSubmit: { hooks: [{ type: 'command', command: commands[0] }] },
-    PreToolUse: { matcher: '.*', hooks: [{ type: 'command', command: commands[1] }] },
+    UserPromptSubmit: { hooks: [{ type: 'command', command: commands[0], ...(host === 'codex' && { additionalContextLimit: 0 }) }] },
+    PreToolUse: { matcher: host === 'codex' ? '^apply_patch$' : '^(Edit|Write|MultiEdit)$',
+      hooks: [{ type: 'command', command: commands[1] }] },
   };
 }
 
@@ -142,17 +157,20 @@ function shortToken(file) {
   }
 }
 
-export function hookCommands(node, home, hookRoot, version) {
+export function hookCommands(node, home, hookRoot, version, previous) {
   const executable = shortToken(node);
-  const shortHome = hookRoot ? undefined : shortToken(home);
-  const runtime = hookRoot ?? (shortHome && path.join(shortHome, '.agents', 'agent-easy'));
-  if (!executable || !runtime || !safeToken(runtime)) {
+  const shortHome = !hookRoot || (previous?.installed && !previous.hookRoot) ? shortToken(home) : undefined;
+  const physical = shortHome && path.join(shortHome, '.agents', 'agent-easy');
+  const runtime = hookRoot ?? physical;
+  const readRoot = previous?.readRoot ?? previous?.hookRoot ?? (previous?.installed ? physical : undefined) ?? runtime;
+  if (!executable || !runtime || !safeToken(runtime) || !readRoot || !safeToken(readRoot)) {
     throw new Error('守卫需要无空格的 Node 和启动路径；请提供无空格的 --hook-root 或使用可用短路径');
   }
-  return ['turn', 'pre-tool'].map(event => ({
-    native: `${posix(executable)} ${posix(path.join(runtime, version, 'hooks', 'guard-runner.mjs'))} --event ${event}`,
-    agy: `${executable} hooks/guard-runner.mjs --event ${event} --antigravity --version ${version}`,
-  }));
+  const command = root => `${posix(executable)} ${posix(path.join(root, 'hooks', 'guard-runner.mjs'))}`;
+  const native = host => guardEvents.map(event =>
+    `${command(path.join(runtime, version))} ${guardEventFlag} ${event} ${guardHostFlag} ${host}`);
+  return { readRoot, readCommand: command(readRoot), claude: native('claude'), codex: native('codex'),
+    agy: guardEvents.map(event => `${executable} hooks/guard-runner.mjs ${guardEventFlag} ${event}`) };
 }
 
 export function wrappers(node, entry, home, feedback) {

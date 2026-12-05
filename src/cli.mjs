@@ -7,7 +7,7 @@ const HELP = [
   'agent-easy --urgent <target> <正文>|-',
   'agent-easy bind <target>',
   'agent-easy digest <target>',
-  'agent-easy -d <单号...> (--commit <提交号> | --duplicate "<单号> <依据>" | --wontfix <依据>) [--sheet <仓内路径>]',
+  'agent-easy -d <目标/#短号|单号>... (--commit <提交号> | --duplicate "<单号> <依据>" | --wontfix <依据>)',
   'agent-easy audit [天数]',
   'target  ' + TARGET_DESCRIPTION + '。- 从 stdin 读正文，-- 后为字面参数。',
 ].join('\n') + '\n';

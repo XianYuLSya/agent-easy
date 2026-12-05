@@ -3,14 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as wait } from 'node:timers/promises';
-import { packageRoot, skillRoot, linkContractUrl } from './src/layout.mjs';
+import { packageRoot, skillRoot, linkContractUrl, guardEventFlag, guardEvents } from './src/layout.mjs';
+import { withLock } from './src/registry.mjs';
 import { prepareCodexConfig } from './hooks/codex-config.mjs';
 import { agyHooks, guard, hookCommands, nativeHooks, ownsHook, refreshLs, service, updateHooks, updateMcp, wrappers } from './hooks/client-config.mjs';
-import { acquire, atomic, checkParents, compareFeedback, inventory, json, readObject, remove, replaceMount, restore, stat, verifiedCopy, verifiedFeedbackCopy, within } from './hooks/install-files.mjs';
+import { acquire, atomic, checkParents, compareFeedback, feedbackInventory, feedbackSnapshot, inventory, json, readObject, remove, replaceMount, restore, stat, verifiedCopy, verifiedFeedbackCopy, within } from './hooks/install-files.mjs';
 
 const args = { '--home': 'home', '--hook-root': 'hookRoot', '--codex': 'codex' };
 const flags = { '--uninstall': 'uninstall', '--rollback': 'rollback', '--retire-legacy': 'retire', '--no-sync': 'noSync', '--help': 'help', '-h': 'help' };
@@ -96,13 +97,14 @@ function mcpSmoke(runtime, env) {
   }
 }
 
-function guardSmoke(exe, runner, env, cwd, commands, clients = [false, true]) {
-  for (const [index, event] of ['turn', 'pre-tool'].entries()) {
-    for (const agy of clients) {
+function guardSmoke(exe, runner, env, cwd, commands, clients = ['claude', 'agy']) {
+  for (const [index, event] of guardEvents.entries()) {
+    for (const client of clients) {
+      const agy = client === 'agy';
       const input = JSON.stringify(agy ? { trajectoryId: 'fixture', toolCall: {} } : {});
       const launch = { input, cwd: commands && !agy ? env.HOME : cwd, env, label: '守卫冒烟' };
-      const output = commands ? run(agy ? commands[index].agy : commands[index].native, [], { ...launch, shell: true })
-        : run(exe, [runner, '--event', event], launch);
+      const output = commands ? run(commands[client][index], [], { ...launch, shell: true })
+        : run(exe, [runner, guardEventFlag, event], launch);
       const expected = agy && event === 'pre-tool' ? { decision: 'allow' } : {};
       if (!isDeepStrictEqual(JSON.parse(output), expected)) throw new Error(`守卫 ${event} 回包不符`);
     }
@@ -115,7 +117,7 @@ function internalRoot() {
     path.relative(skillRoot, path.join(repo, 'skills', '工程', 'agent-easy')) === '' ? repo : undefined;
 }
 
-function prepareRuntime(runtime, scratch, env, previous, home, directory) {
+function prepareRuntime(runtime, scratch, env, previous, settings) {
   for (const rel of runtimeFiles) copyVerifiedFile(path.join(packageRoot, rel), path.join(runtime, rel));
   const skill = path.join(runtime, 'skills', 'agent-easy');
   for (const rel of skillFiles) copyVerifiedFile(path.join(skillRoot, rel), path.join(skill, rel));
@@ -139,7 +141,7 @@ function prepareRuntime(runtime, scratch, env, previous, home, directory) {
   if (!run(process.execPath, [cli, 'install-smoke'], options).includes(fixture)) throw new Error('反馈 CLI 未读回冒烟反馈');
   mcpSmoke(runtime, isolated);
   guardSmoke(process.execPath, path.join(runtime, 'hooks/guard-runner.mjs'), isolated, mock);
-  atomic(path.join(runtime, 'install-feedback.json'), json({ home, directory }));
+  atomic(path.join(runtime, 'install-feedback.json'), json(settings));
 }
 
 function apply(item, backup, slot, before) {
@@ -178,19 +180,46 @@ function installedRuntime(runtime, active) {
   return path.join(runtime, active.version);
 }
 
-function feedbackManifests(roots, backup) {
-  return roots.map((root, index) => ({ root, before: backup
-    ? verifiedFeedbackCopy(root, path.join(backup, index ? 'feedback-previous-before' : 'feedback-before'))
-    : inventory(root) }));
+function backupPath(backup, index, phase) {
+  return path.join(backup, index ? `feedback-previous-${phase}` : `feedback-${phase}`);
 }
 
-function feedbackAfter(boxes, backup) {
-  return boxes.map(({ root, before }, index) => {
-    const after = inventory(root);
-    const { added } = compareFeedback(before, after);
-    if (added && backup) verifiedFeedbackCopy(root, path.join(backup, index ? 'feedback-previous-after' : 'feedback-after'));
-    return { root, before, after, added };
-  });
+function sampleBox(root, sample) {
+  // Absence is an empty snapshot. A box created afterward belongs to the next sample.
+  return stat(root) ? withLock(root, 'archive', () => sample(true)) : sample(false);
+}
+
+async function feedbackManifests(roots, ticketIds, backup) {
+  const boxes = [];
+  for (const [index, root] of roots.entries()) {
+    const before = await sampleBox(root, present => present ? feedbackSnapshot(root, backup
+      ? verifiedFeedbackCopy(root, backupPath(backup, index, 'before')) : feedbackInventory(root), ticketIds(root))
+      : feedbackSnapshot(root, {}, []));
+    boxes.push({ root, before });
+  }
+  return boxes;
+}
+
+async function feedbackAfter(boxes, ticketIds, backup) {
+  const checked = [];
+  for (const [index, { root, before }] of boxes.entries()) {
+    checked.push(await sampleBox(root, present => {
+      const after = present ? feedbackSnapshot(root, feedbackInventory(root), ticketIds(root)) : feedbackSnapshot(root, {}, []);
+      const added = compareFeedback(before, after);
+      if (backup && !isDeepStrictEqual(before.files, after.files)) verifiedFeedbackCopy(root, backupPath(backup, index, 'after'));
+      return { root, before: before.files, after: after.files, added };
+    }));
+  }
+  return checked;
+}
+
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function mountBytes(file) {
+  const info = stat(file);
+  if (!info) return;
+  if (!info.isFile()) throw new Error(`守卫入口不是普通文件：${file}`);
+  return { bytes: fs.readFileSync(file).toString('base64'), mode: info.mode & 0o777 };
 }
 
 function rollbackConflict(conflicts) {
@@ -274,8 +303,10 @@ export async function install(options = {}, env = process.env) {
   if (!skillRoot || !linkContractUrl) throw new Error('缺少技能维护目录');
   const home = path.resolve(options.home ?? homedir());
   const { feedbackRoot } = await import(linkContractUrl);
-  const { feedbackCounts } = await import('./src/core.mjs');
-  if (typeof feedbackCounts !== 'function') throw new Error('反馈运行体缺少有效清单计数接口');
+  const { feedbackCounts, feedbackTicketIds } = await import('./src/core.mjs');
+  if (typeof feedbackCounts !== 'function' || typeof feedbackTicketIds !== 'function') {
+    throw new Error('反馈运行体缺少安装清单接口；请使用完整发行包重试');
+  }
   const runtime = path.join(home, '.agents', 'agent-easy');
   const installation = path.join(home, '.agents', 'agent-easy-install');
   const pointer = path.join(installation, 'latest.json');
@@ -292,6 +323,10 @@ export async function install(options = {}, env = process.env) {
   const agyHooksFile = path.join(plugin, 'hooks.json');
   const agyRunner = path.join(plugin, 'hooks', 'guard-runner.mjs');
   const agyVersion = path.join(plugin, 'hooks', 'current-version.json');
+  const readRunner = path.join(runtime, 'hooks', 'guard-runner.mjs');
+  const source = path.join(packageRoot, 'hooks', 'guard-runner.mjs');
+  const dispatcher = fs.readFileSync(source);
+  const dispatcherHash = sha256(dispatcher);
   const skillPaths = [path.join(home, '.agents', 'skills', 'agent-easy'), path.join(claude, 'skills', 'agent-easy')];
   const bin = path.join(home, '.local', 'bin');
   const paths = [installation, runtime, legacyPlugin, plugin, codex, claude, gemini,
@@ -328,7 +363,15 @@ export async function install(options = {}, env = process.env) {
     }
     const refresh = () => options.noSync || (options.home && !env.AGENT_EASY_REFRESH_LS) ? 'reconnect' : refreshLs(env);
     if (options.rollback) {
-      const items = last.complete ? last.items : last.items.slice(0, last.applied);
+      const items = (last.complete ? last.items : last.items.slice(0, last.applied)).map(item => {
+        if (item.target !== agyRunner || active.agyMount || !active.installed ||
+            readObject(agyVersion).version !== active.version) return item;
+        // A prior successful rollback can leave the compatible runner over the older snapshot.
+        const current = inventory(agyRunner);
+        return current['.']?.[1] === dispatcherHash &&
+          isDeepStrictEqual(item.after, inventory(path.join(previousRuntime, 'hooks/guard-runner.mjs')))
+          ? { ...item, after: current } : item;
+      });
       for (const item of items) {
         if (!within(home, item.target) && (!last.hookRoots?.includes(item.target) ||
             [item.before, item.after, inventory(item.target)].some(data => data && data['.'] &&
@@ -336,16 +379,20 @@ export async function install(options = {}, env = process.env) {
           throw new Error(`安装快照包含越界启动路径：${item.target}`);
         }
       }
-      const before = feedbackManifests(feedbackRoots);
+      const activeItem = items.find(item => item.target === activeFile);
+      const prior = activeItem ? readObject(path.join(previous, String(activeItem.slot))) : active;
+      const priorRuntime = prior.installed ? installedRuntime(runtime, prior) : packageRoot;
+      const ticketIds = root => feedbackTicketIds(root, priorRuntime);
+      const before = await feedbackManifests(feedbackRoots, ticketIds);
       atomic(path.join(previous, 'manifest.json'), json({ ...last, rollingBack: true }));
-      const conflicts = restore(previous, items);
+      const conflicts = restore(previous, items, last.complete);
       if (conflicts.length) throw new Error(rollbackConflict(conflicts));
       prune(last.dirs.filter(dir => within(home, dir) || last.hookRoots?.some(root => within(dir, root))));
       atomic(pointer, json(last.previous));
       const restored = readObject(activeFile);
       const restoredRuntime = installedRuntime(runtime, restored);
       const root = restored.installed ? feedbackRoot(home, restored.feedbackRoot ?? readObject(path.join(restoredRuntime, 'install-feedback.json')).directory) : feedback;
-      const clear = feedbackAfter(before);
+      const clear = await feedbackAfter(before, ticketIds);
       return { action: 'rollback', feedback: { ...feedbackCounts(root, restoredRuntime), added: clear.find(box => box.root === root)?.added ?? 0 }, ls: await refresh() };
     }
     if (last.items && (!last.complete || last.rollingBack)) throw new Error('上次安装或回滚未完成；请先运行 --rollback');
@@ -360,12 +407,14 @@ export async function install(options = {}, env = process.env) {
     const currentRuntime = installedRuntime(runtime, { version });
     const mounted = path.join(currentRuntime, 'skills', 'agent-easy');
     const hookRoot = options.hookRoot ? path.resolve(options.hookRoot) : active.hookRoot;
+    const activeAliases = [...new Set([...(active.hookRoots ?? []), active.hookRoot].filter(Boolean))];
+    const aliases = [...new Set([...activeAliases, hookRoot].filter(Boolean))];
     if (!installing && hookRoot !== active.hookRoot) throw new Error('--hook-root 与已安装的启动路径不同');
     if (hookRoot && (paths.some(target => within(hookRoot, target) || within(target, hookRoot)) ||
         feedbackRoots.some(root => within(root, hookRoot) || within(hookRoot, root)) || within(path.resolve(packageRoot), hookRoot))) {
       throw new Error('--hook-root 须为独立的启动路径');
     }
-    for (const alias of new Set([hookRoot, active.hookRoot].filter(Boolean))) {
+    for (const alias of aliases) {
       if (stat(alias) && (!stat(alias).isSymbolicLink() || path.relative(runtime, fs.readlinkSync(alias)) !== '')) {
         throw new Error('--hook-root 已被其他文件或链接占用');
       }
@@ -373,8 +422,7 @@ export async function install(options = {}, env = process.env) {
     const agyInstalled = Boolean(stat(gemini));
     const claudeInstalled = Boolean(stat(claude) || stat(claudeMcp));
     const codexInstalled = Boolean(stat(codex));
-    const commands = installing && (agyInstalled || claudeInstalled || codexInstalled) ? hookCommands(process.execPath, home, hookRoot, version) : undefined;
-    const native = commands?.map(command => command.native) ?? [];
+    const commands = installing ? hookCommands(process.execPath, home, hookRoot, version, active) : undefined;
     const repo = internalRoot();
     const roots = [path.join(runtime, 'hooks/guard-runner.mjs'), path.join(previousRuntime, 'hooks/guard-runner.mjs')];
     if (repo) roots.push(path.join(repo, 'projects/agent-easy/tools/long-term/guard-runner.mjs'));
@@ -390,11 +438,10 @@ export async function install(options = {}, env = process.env) {
     const setJson = (target, data) => {
       if (!isDeepStrictEqual(config(target), data) || (!stat(target) && Object.keys(data).length)) add(target, { bytes: json(data), json: true });
     };
-    const setMcp = (target, spec, create = false) => {
-      if (create || stat(target)) { observe(target); setJson(target, updateMcp(target, spec)); }
+    const setMcp = (target, spec, create = false, agyLegacy) => {
+      if (create || stat(target)) { observe(target); setJson(target, updateMcp(target, spec, agyLegacy)); }
     };
     const setSkills = (target, enabled, legacy) => { observe(target); setJson(target, manageSkills(target, home, enabled, legacy)); };
-    const source = path.join(packageRoot, 'hooks', 'guard-runner.mjs');
     const legacyMcp = path.join(legacyPlugin, 'mcp_config.json');
     const legacyConfig = path.join(gemini, 'config.json');
     const cleanLegacyMcp = () => {
@@ -410,10 +457,10 @@ export async function install(options = {}, env = process.env) {
       }
       return peers;
     };
-    const activeAliases = [...new Set([...(active.hookRoots ?? []), active.hookRoot].filter(Boolean))];
-    const aliases = [...new Set([...activeAliases, hookRoot].filter(Boolean))];
-    const server = installing ? { command: process.execPath, args: [path.join(currentRuntime, 'src', 'mcp-server.mjs')],
-      env: { HOME: home, USERPROFILE: home, AGENT_FEEDBACK_DIR: feedback } } : undefined;
+    const server = host => installing ? { command: process.execPath, args: [path.join(currentRuntime, 'src', 'mcp-server.mjs')],
+      env: { HOME: home, USERPROFILE: home, AGENT_FEEDBACK_DIR: feedback, ...(host && { AGENT_FEEDBACK_HOST: host }) } } : undefined;
+    let agyMount = active.agyMount;
+    let readMount = active.readMount;
 
     if (options.retire) {
       noLegacyProcess(home, testEnvironment(home, scratch, env));
@@ -432,11 +479,23 @@ export async function install(options = {}, env = process.env) {
       setJson(claudeHooks, updateHooks(config(claudeHooks), {}, oldStop, ['Stop']));
       erase(path.join(home, '.agents', service));
     } else {
+      observe(readRunner);
+      const readHash = observed.get(readRunner)['.']?.[1];
+      if (readMount && readHash !== readMount.hash) throw new Error(rollbackConflict([readRunner]));
       if (installing) {
         if (stat(runtime) && (!stat(runtime).isDirectory() || within(runtime, path.resolve(packageRoot)))) throw new Error('运行体落点与安装源重叠或不是实体目录');
-        prepareRuntime(staged, scratch, env, previousRuntime, home, feedback);
+        prepareRuntime(staged, scratch, env, previousRuntime, { home, directory: feedback, readCommand: commands.readCommand });
         add(currentRuntime, { source: staged, dependency: true });
-        if (hookRoot && !stat(hookRoot)) add(hookRoot, { link: runtime, dependency: true });
+        const readAlias = activeAliases.includes(commands.readRoot) ? commands.readRoot : undefined;
+        for (const alias of new Set([hookRoot, readAlias].filter(Boolean))) {
+          if (!stat(alias)) add(alias, { link: runtime, dependency: true });
+        }
+        const original = readMount ? readMount.original :
+          !active.installed || readHash !== dispatcherHash ? mountBytes(readRunner) : undefined;
+        if (readHash !== dispatcherHash) {
+          add(readRunner, { bytes: dispatcher, dependency: true, keepDispatcher: Boolean(active.installed && !readMount && !original) });
+        }
+        readMount = { hash: dispatcherHash, original };
       }
       for (const name of ['agent-easy', service]) {
         for (const [suffix, contents] of Object.entries(wrappers(process.execPath, path.join(currentRuntime, 'bin', 'agent-easy.mjs'), home, feedback))) {
@@ -451,29 +510,62 @@ export async function install(options = {}, env = process.env) {
         if (installing) add(target, { link: mounted, mount: true });
         else erase(target);
       }
-      setMcp(path.join(home, '.agents', 'mcp.json'), server, installing);
+      setMcp(path.join(home, '.agents', 'mcp.json'), server(), installing);
       if (agyInstalled) {
         if (sync) {
-          setMcp(path.join(gemini, 'mcp_config.json'), server, installing);
+          setMcp(path.join(gemini, 'mcp_config.json'), server('agy'), installing, config(legacyMcp));
           cleanLegacyMcp();
         }
         setSkills(path.join(gemini, 'skills.json'), installing);
-        if (installing) {
-          add(agyVersion, { bytes: json({ version }), dependency: true });
-          add(agyRunner, { bytes: fs.readFileSync(source), dependency: true });
-        } else {
-          erase(agyRunner, { late: true });
-          erase(agyVersion, { late: true });
+        const oldHooks = config(agyHooksFile);
+        observe(agyRunner);
+        observe(agyVersion);
+        const runnerHash = observed.get(agyRunner)['.']?.[1];
+        const legacyOwned = Object.values(oldHooks[guard] ?? {}).filter(Array.isArray).flat()
+          .some(item => (Array.isArray(item?.hooks) ? item.hooks : [item])
+            .some(handler => handler?.type === 'command' && owns('agy')(handler.command)));
+        const registered = active.installed && active.version && (agyMount ||
+          (active.hooks?.agy?.length && (observed.get(agyVersion)['.'] || legacyOwned)));
+        const legacyHash = registered && !agyMount && inventory(path.join(previousRuntime, 'hooks/guard-runner.mjs'))['.']?.[1];
+        if (registered && (typeof runnerHash !== 'string' || readObject(agyVersion).version !== active.version ||
+            ![agyMount?.hash ?? legacyHash, ...(!agyMount ? [dispatcherHash] : [])].includes(runnerHash))) {
+          throw new Error(rollbackConflict([agyRunner, agyVersion]));
         }
-        setJson(agyHooksFile, agyHooks(config(agyHooksFile), commands?.map(command => command.agy), owns('agy')));
+        if (installing) {
+          const original = agyMount?.original ?? (registered || legacyOwned ? {} : {
+            runner: mountBytes(agyRunner), pointer: mountBytes(agyVersion),
+          });
+          if (runnerHash !== dispatcherHash) {
+            add(agyRunner, { bytes: dispatcher, dependency: true, keepDispatcher: Boolean(registered && !agyMount) });
+          }
+          add(agyVersion, { bytes: json({ version }), dependency: true });
+          agyMount = { hash: dispatcherHash, original };
+        } else if (registered) {
+          for (const [key, target] of [['runner', agyRunner], ['pointer', agyVersion]]) {
+            const prior = agyMount?.original?.[key];
+            if (prior) add(target, { bytes: Buffer.from(prior.bytes, 'base64'), mode: prior.mode, late: true });
+            else erase(target, { late: true });
+          }
+        }
+        setJson(agyHooksFile, agyHooks(oldHooks, commands?.agy, owns('agy')));
       }
-      if (claudeInstalled) setJson(claudeHooks, updateHooks(config(claudeHooks), nativeHooks(installing ? native : undefined), owns('claude'), hookEvents));
-      if (sync) setMcp(claudeMcp, server && { type: 'stdio', ...server });
+      if (claudeInstalled) setJson(claudeHooks, updateHooks(config(claudeHooks), nativeHooks('claude', commands?.claude), owns('claude'), hookEvents));
+      if (sync && claudeInstalled) setMcp(claudeMcp, installing ? { type: 'stdio', ...server('claude') } : undefined, installing);
       if (!installing) {
         for (const alias of aliases) {
           if (stat(alias)?.isSymbolicLink() && path.relative(runtime, fs.readlinkSync(alias)) === '') erase(alias, { late: true });
         }
-        if (sync || !active.synced) erase(runtime, { late: true });
+        const removeRuntime = sync || !active.synced;
+        if (removeRuntime && !readMount?.original) erase(runtime, { late: true });
+        else if (readMount?.original) {
+          const { bytes, mode } = readMount.original;
+          add(readRunner, { bytes: Buffer.from(bytes, 'base64'), mode, late: true });
+          if (removeRuntime) {
+            for (const entry of fs.readdirSync(runtime, { withFileTypes: true })) {
+              if (entry.isDirectory() && versionName.test(entry.name)) erase(path.join(runtime, entry.name), { late: true });
+            }
+          }
+        } else if (readMount || readHash === dispatcherHash) erase(readRunner, { late: true });
       }
     }
 
@@ -481,33 +573,37 @@ export async function install(options = {}, env = process.env) {
       const old = config(codexHooks);
       observe(codexConfig);
       const validate = options.retire ? command => ownsHook(command, { host: 'codex', kind: 'stop', home }) : owns('codex');
-      const next = options.retire ? updateHooks(old, {}, validate, ['Stop']) : updateHooks(old, nativeHooks(installing ? native : undefined), validate, hookEvents);
+      const next = options.retire ? updateHooks(old, {}, validate, ['Stop']) : updateHooks(old, nativeHooks('codex', commands?.codex), validate, hookEvents);
       const contents = json(next);
       const executable = options.codex ?? env.AGENT_EASY_CODEX ?? findCodex(home, env);
       const prepared = await prepareCodexConfig({ executable, scratch: path.join(scratch, 'codex'), cwd: installation, env: isolated,
-        config: codexConfig, hooks: codexHooks, updated: contents, owned: validate, commands: native,
-        server, keepMcp: !sync || options.retire });
+        config: codexConfig, hooks: codexHooks, updated: contents, owned: validate, commands: commands?.codex ?? [],
+        server: server('codex'), keepMcp: !sync || options.retire });
       if (prepared && (!stat(codexConfig) || !fs.readFileSync(codexConfig).equals(prepared))) add(codexConfig, { bytes: prepared });
       if (!isDeepStrictEqual(config(codexHooks), next)) add(codexHooks, { bytes: contents, json: true });
     }
 
-    if (installing) add(activeFile, { bytes: json({ installed: true, version, hookRoot, hookRoots: aliases, feedbackRoot: feedback,
-      hooks: { agy: commands?.map(command => command.agy), claude: native, codex: native }, synced: sync || active.synced }), dependency: true });
+    if (installing) add(activeFile, { bytes: json({ installed: true, version, hookRoot, hookRoots: aliases, feedbackRoot: feedback, agyMount,
+      readRoot: commands.readRoot, readMount,
+      hooks: { agy: agyInstalled ? commands.agy : [], claude: claudeInstalled ? commands.claude : [], codex: codexInstalled ? commands.codex : [] },
+      synced: sync || active.synced }), dependency: true });
     else if (options.uninstall) erase(activeFile);
 
     plan.sort((a, b) => Number(Boolean(a.late)) - Number(Boolean(b.late)));
     const backup = fs.mkdtempSync(path.join(installation, 'snapshot-'));
-    const boxes = feedbackManifests(feedbackRoots, backup);
-    const before = boxes[0].before;
+    const boxes = await feedbackManifests(feedbackRoots, root => feedbackTicketIds(root, installing ? staged : currentRuntime), backup);
+    const before = boxes[0].before.files;
     const manifestFile = path.join(backup, 'manifest.json');
     const dirs = originalDirs(plan);
     const items = plan.map((item, slot) => {
       const { target, dependency } = item;
       const before = verifiedCopy(target, path.join(backup, String(slot)));
       if (!isDeepStrictEqual(before, observed.get(target))) throw new Error(`安装路径发生并发变更：${target}`);
-      return { target, slot, before, after: installedInventory(backup, item, slot, before), json: item.json, mount: item.mount, dependency };
+      return { target, slot, before, after: installedInventory(backup, item, slot, before), json: item.json, mount: item.mount, dependency,
+        keepDispatcher: item.keepDispatcher };
     });
-    const manifest = { previous: latest, dirs, items, hookRoots: aliases, applied: 0, complete: false, feedback: before, feedbackBoxes: boxes };
+    const feedbackBoxes = boxes.map(({ root, before }) => ({ root, before: before.files }));
+    const manifest = { previous: latest, dirs, items, hookRoots: aliases, applied: 0, complete: false, feedback: before, feedbackBoxes };
     atomic(manifestFile, json(manifest));
     atomic(pointer, json({ name: path.basename(backup) }));
     const late = plan.findIndex(item => item.late);
@@ -524,12 +620,12 @@ export async function install(options = {}, env = process.env) {
     try {
       switchFiles(0, late === -1 ? plan.length : late);
       if (installing) {
-        const clients = [...(agyInstalled ? [true] : []), ...(claudeInstalled || codexInstalled ? [false] : [])];
+        const clients = [...(agyInstalled ? ['agy'] : []), ...(claudeInstalled ? ['claude'] : []), ...(codexInstalled ? ['codex'] : [])];
         guardSmoke(process.execPath, agyRunner, isolated, plugin, commands, clients);
       }
       refreshAttempted = true;
       const ls = options.retire ? 'reconnect' : await refresh();
-      const checked = feedbackAfter(boxes, backup);
+      const checked = await feedbackAfter(boxes, root => feedbackTicketIds(root, currentRuntime), backup);
       const counts = { ...feedbackCounts(feedback, currentRuntime), added: checked[0].added };
       if (late !== -1) switchFiles(late, plan.length);
       manifest.complete = true;

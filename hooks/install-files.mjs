@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { feedbackLockDirectory, feedbackTempPrefix, sequenceDirectory } from '../src/layout.mjs';
 
 export const stat = target => fs.lstatSync(target, { throwIfNoEntry: false });
 export const json = data => Buffer.from(JSON.stringify(data, null, 2) + '\n');
@@ -61,9 +62,10 @@ function fileIdentity(file) {
   return `${info.dev}:${info.ino}`;
 }
 
-export function copy(source, target, links) {
-  fs.mkdirSync(path.dirname(target), { recursive: true });
+export function copy(source, target, links, include = () => true, key = '.') {
   const info = fs.lstatSync(source);
+  if (!include(key, info)) return;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
   if (info.isSymbolicLink()) {
     const link = fs.readlinkSync(source);
     if (process.platform === 'win32' && path.isAbsolute(link) && fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) {
@@ -71,7 +73,9 @@ export function copy(source, target, links) {
     } else fs.symlinkSync(link, target);
   } else if (info.isDirectory()) {
     fs.mkdirSync(target, { mode: info.mode });
-    for (const name of fs.readdirSync(source)) copy(path.join(source, name), path.join(target, name), links);
+    for (const name of fs.readdirSync(source)) {
+      copy(path.join(source, name), path.join(target, name), links, include, key === '.' ? name : `${key}/${name}`);
+    }
   } else if (info.isFile()) {
     const identity = links && fileIdentity(source);
     const peer = links?.get(identity);
@@ -86,11 +90,11 @@ export function copy(source, target, links) {
   } else throw new Error(`无法备份特殊文件：${source}`);
 }
 
-export function inventory(root) {
+export function inventory(root, include = () => true) {
   const items = [];
   function visit(file, key) {
     const info = stat(file);
-    if (!info) return;
+    if (!info || !include(key, info)) return;
     if (info.isSymbolicLink()) items.push([key, ['link', fs.readlinkSync(file)]]);
     else if (info.isFile()) items.push([key, ['file', createHash('sha256').update(fs.readFileSync(file)).digest('hex'), info.mode & 0o777]]);
     else if (info.isDirectory()) {
@@ -122,14 +126,23 @@ function linkGroups(identities) {
   });
 }
 
+const sequenceFile = key => key.startsWith(sequenceDirectory + '/');
+function persistentFeedback(key, info) {
+  if (key === feedbackLockDirectory || path.posix.basename(key).startsWith(feedbackTempPrefix)) return false;
+  if (key === sequenceDirectory) return info.isDirectory();
+  return !sequenceFile(key) || (info.isFile() && /^[^./][^/]*\.json$/.test(path.posix.basename(key)));
+}
+
+export const feedbackInventory = root => inventory(root, persistentFeedback);
+
 export function verifiedFeedbackCopy(source, target) {
-  const manifest = inventory(source);
+  const manifest = feedbackInventory(source);
   const originals = feedbackIdentities(source, manifest);
-  if (manifest['.']) copy(source, target, new Map());
-  const copied = inventory(target);
+  if (manifest['.']) copy(source, target, new Map(), persistentFeedback);
+  const copied = feedbackInventory(target);
   const copies = feedbackIdentities(target, copied);
   const sourceIds = new Set(Object.values(originals));
-  if (!isDeepStrictEqual(manifest, copied) || !isDeepStrictEqual(manifest, inventory(source)) ||
+  if (!isDeepStrictEqual(manifest, copied) || !isDeepStrictEqual(manifest, feedbackInventory(source)) ||
       !isDeepStrictEqual(originals, feedbackIdentities(source, manifest)) ||
       !isDeepStrictEqual(linkGroups(originals), linkGroups(copies)) || Object.values(copies).some(id => sourceIds.has(id))) {
     throw new Error(`反馈快照的字节或链接拓扑不一致：${source}`);
@@ -160,15 +173,36 @@ export function replaceMount(target, prepared, displaced, expected) {
   }
 }
 
+export function feedbackSnapshot(root, files, tickets) {
+  const sequences = Object.fromEntries(Object.keys(files).filter(sequenceFile).map(key => [key, readObject(path.join(root, key))]));
+  return { files, tickets: Array.from(tickets), sequences, identities: feedbackIdentities(root, files) };
+}
+
+function sequenceAdvanced(before, after) {
+  return Number.isSafeInteger(before.next) && Number.isSafeInteger(after?.next) && after.next >= before.next &&
+    isObject(before.map) && isObject(after.map) && Object.entries(before.map).every(([key, id]) => after.map[key] === id) &&
+    Object.keys(after.map).every(key => Object.hasOwn(before.map, key) ||
+      (/^[1-9]\d*$/.test(key) && Number(key) >= before.next && Number(key) < after.next));
+}
+
 export function compareFeedback(before, after) {
-  const pending = Object.keys(after).filter(key => after[key][0] === 'file' && key !== '.' && !key.startsWith('.') && key.endsWith('.md'));
-  const archived = Object.keys(after).filter(key => after[key][0] === 'file' && key.startsWith('.done/') && key.endsWith('.md'));
-  const resurrected = archived.some(key => after[key.slice(6)] && !(before[key] && before[key.slice(6)]));
-  if (resurrected || Object.entries(before).some(([key, value]) => !isDeepStrictEqual(value, after[key]))) {
+  const archived = Object.keys(after.files).filter(key => key.startsWith('.done/') && key.endsWith('.md') && after.identities[key]);
+  const archivedByInode = new Map(archived.map(key => [after.identities[key], after.files[key]]));
+  const resurrected = archived.some(key => after.identities[key.slice(6)] &&
+    after.identities[key] !== after.identities[key.slice(6)] && !(before.files[key] && before.files[key.slice(6)]));
+  const changed = Object.entries(before.files).some(([key, value]) => {
+    if (sequenceFile(key)) return !after.files[key] ||
+      (!isDeepStrictEqual(value, after.files[key]) && !sequenceAdvanced(before.sequences[key], after.sequences[key]));
+    if (isDeepStrictEqual(value, after.files[key])) return false;
+    return after.files[key] || !key.endsWith('.md') || key.startsWith('.done/') ||
+      !isDeepStrictEqual(value, archivedByInode.get(before.identities[key]));
+  });
+  const retained = new Set(after.tickets);
+  if (resurrected || changed || before.tickets.some(ticket => !retained.has(ticket))) {
     throw new Error('反馈目录在切换期间出现变更或重复；配置已回退后请核对反馈清单');
   }
-  return { pending: pending.length, archived: archived.length, added: Object.values(after).filter(item => item[0] === 'file').length -
-    Object.values(before).filter(item => item[0] === 'file').length };
+  const existing = new Set(before.tickets);
+  return after.tickets.filter(ticket => !existing.has(ticket)).length;
 }
 
 export function acquire(directory) {
@@ -194,10 +228,14 @@ export function acquire(directory) {
 
 const missing = Symbol('missing');
 
-function reverseJson(before, installed, current, field = '') {
+function reverseJson(before, installed, current, key) {
   if (isDeepStrictEqual(before, installed) || isDeepStrictEqual(before, current)) return current;
   if (isDeepStrictEqual(installed, current)) return before;
-  if (!isObject(current) || field === 'agent-feedback' || (before !== missing && !isObject(before)) ||
+  if (key === 'agent-feedback' && before === missing &&
+      (typeof installed?.command === 'string' || typeof installed?.url === 'string')) {
+    throw new Error('新增反馈服务已有并发修改');
+  }
+  if (!isObject(current) || (before !== missing && !isObject(before)) ||
       (installed !== missing && !isObject(installed))) throw new Error('配置项同时被修改');
   const value = (object, key) => object !== missing && Object.hasOwn(object, key) ? object[key] : missing;
   const fields = new Set([...Object.keys(before), ...Object.keys(installed), ...Object.keys(current)]);
@@ -205,7 +243,7 @@ function reverseJson(before, installed, current, field = '') {
     .filter(([, next]) => next !== missing));
 }
 
-export function restore(backup, items) {
+export function restore(backup, items, keepDispatcher = false) {
   const conflicts = [];
   const changes = [];
   for (const item of items) {
@@ -213,6 +251,10 @@ export function restore(backup, items) {
     const source = path.join(backup, String(item.slot));
     if (!isDeepStrictEqual(item.before, inventory(source))) throw new Error(`安装备份损坏：${source}`);
     const current = inventory(item.target);
+    if (keepDispatcher && item.keepDispatcher) {
+      if (!isDeepStrictEqual(current, item.after)) conflicts.push(item.target);
+      continue;
+    }
     if (isDeepStrictEqual(current, item.before)) continue;
     const mount = item.mount ? path.join(backup, 'mounts', String(item.slot)) : undefined;
     const previous = mount && path.join(mount, 'previous');

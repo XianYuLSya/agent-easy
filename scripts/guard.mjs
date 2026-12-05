@@ -1,126 +1,48 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
-  appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
-  realpathSync, statSync, writeSync,
+  existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync,
+  rmSync, rmdirSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { feedbackArchived, feedbackRoot, parseSheetLinks, targetResolver } from './link-contract.mjs';
 
 const home = homedir();
-const archiveRoot = feedbackRoot(home, process.env.AGENT_FEEDBACK_DIR);
-const hostCwd = process.cwd();
-const agyPluginPath = /\/\.gemini\/config\/plugins\/agent-easy-guard(?:\/|$)/i;
+const skillDirectory = dirname(dirname(fileURLToPath(import.meta.url)));
+const runtime = process.env.AGENT_EASY_RUNTIME ?? skillDirectory;
 const cacheRoot = join(home, '.agents', '.cache');
-const cacheDir = join(cacheRoot, 'agent-easy');
-const sessionsDir = join(cacheDir, 'sessions');
+const cache = join(cacheRoot, 'agent-easy');
+const mappingDir = join(cache, 'workspaces');
+const receiptDir = join(cache, 'rule-reads');
+const ticketDir = join(cache, 'rule-requests');
+const lockDir = join(cache, 'locks');
+const files = ['SKILL.md', '通用规范.md', 'skill与提示词.md', '工具.md', '反馈与闭环.md'];
+const ticketLifetimeMs = 10 * 60 * 1000;
 const maxInputBytes = 32 * 1024 * 1024;
-const inputTimeoutMs = 3000;
 const promptNames = new Set(['gemini.md', 'claude.md', 'agents.md']);
 const codeExtensions = new Set('.ps1,.sh,.bash,.cmd,.bat,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.go,.rs,.java,.c,.cpp,.h,.cs,.exe,.dll,.wasm,.png,.jpg,.svg,.lock'.split(','));
 const configNames = new Set('settings.json,hooks.json,plugins.json,skills.json,package.json,tsconfig.json,workflow.json'.split(','));
 const docExtensions = new Set(['.md', '.mdc', '.txt', '.yaml', '.yml', '.json']);
 const exemptPath = /\/(?:\.work\/(?:changes|reports|tmp)|clean|\.git|node_modules|\.agents\/(?:\.cache|backups))\//;
 const codeDirectory = /\/(?:scripts|tools|src|dist|build|bin|test|tests)\//;
-const heading = /^\s*(?:#{1,6}\s+|[-+*]\s+|\d+[.)]\s+)?(?:\*\*)?(改前|改后|改动原因|痛点、阻塞|期望结果)(?=[\s*：:]|$)/gm;
-const sheetMetadata = /^[^\S\r\n]*(?:关联反馈|归属会话)[：:][^\r\n]*/gm;
+const agyMount = /\/\.gemini\/config\/plugins\/agent-easy-guard(?:\/|$)/i;
 const canonicalPaths = new Map();
 
-const slash = (path) => path.replaceAll('\\', '/');
-const pathKey = (path) => slash(path).toLowerCase();
+const slash = path => path.replaceAll('\\', '/');
+const pathKey = path => slash(path).toLowerCase();
 const fileKey = process.platform === 'win32' ? pathKey : slash;
-const skillMounts = new Set([home, process.env.USERPROFILE, process.env.HOME].filter(Boolean)
-  .flatMap((dir) => ['.agents', '.claude'].map((host) => resolve(dir, host, 'skills'))));
-const skillMountKeys = new Set([...skillMounts].map(fileKey));
-const isAgyPluginCwd = agyPluginPath.test(slash(hostCwd));
-const isAgyContext = isAgyPluginCwd || agyPluginPath.test(slash(process.argv[1] ?? ''));
-const eventFlag = process.argv.indexOf('--event');
-const cliEvent = eventFlag === -1 ? undefined : process.argv[eventFlag + 1];
-const isPreTool = (event) => event === 'pre-tool' || event === 'PreToolUse';
-const allow = (isAgy) => isAgy ? { decision: 'allow' } : {};
-
-function readText(path) {
-  try {
-    return readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
-  } catch (error) {
-    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
-    return '';
-  }
-}
-
-function sessionHash(sessionId) {
-  return createHash('sha256').update(sessionId).digest('hex').slice(0, 32);
-}
-
-function readCache(path) {
-  try {
-    return readText(path);
-  } catch {
-    return '';
-  }
-}
-
-function parseCacheRecord(text) {
-  if (!text.trim()) return undefined;
-  try {
-    return JSON.parse(text);
-  } catch {
-    // An incomplete or malformed line does not affect other records.
-  }
-}
-
-const rankNumber = (value) => Number.isFinite(value) ? value : -Infinity;
-
-function laterRank([time, order, value], [previousTime, previousOrder, previousValue]) {
-  return time > previousTime || (time === previousTime &&
-    (order > previousOrder || (order === previousOrder && value > previousValue)));
-}
-
-function readSession(sessionId) {
-  const session = {};
-  let workspaceRank = [-Infinity, -Infinity, ''];
-  let agyRank = [-Infinity, -Infinity, ''];
-
-  function merge(record) {
-    if (!record || typeof record !== 'object') return;
-    const { turnStartMs, updatedAt, lastWorkspace, agyTurn } = record;
-    if (Number.isFinite(turnStartMs)) session.turnStartMs = Math.max(rankNumber(session.turnStartMs), turnStartMs);
-    if (Number.isFinite(updatedAt)) session.updatedAt = Math.max(rankNumber(session.updatedAt), updatedAt);
-    if (typeof lastWorkspace === 'string' && lastWorkspace.trim() && !lastWorkspace.includes('\0')) {
-      const rank = [rankNumber(turnStartMs), rankNumber(updatedAt), lastWorkspace];
-      if (laterRank(rank, workspaceRank)) {
-        workspaceRank = rank;
-        session.lastWorkspace = lastWorkspace;
-      }
-    }
-    if (typeof agyTurn === 'string' && agyTurn) {
-      const [createdAt, stepIndex] = agyTurn.split('/');
-      const rank = [rankNumber(Date.parse(createdAt)), rankNumber(Number(stepIndex)), agyTurn];
-      if (laterRank(rank, agyRank)) {
-        agyRank = rank;
-        session.agyTurn = agyTurn;
-      }
-    }
-  }
-
-  const legacy = parseCacheRecord(readCache(join(cacheRoot, 'agent-easy-turns.json')));
-  if (legacy && Object.hasOwn(legacy, sessionId)) merge(legacy[sessionId]);
-  const path = join(sessionsDir, sessionHash(sessionId));
-  merge(parseCacheRecord(readCache(path + '.json')));
-  for (const line of readCache(path + '.jsonl').split('\n')) merge(parseCacheRecord(line));
-  return session;
-}
-
-function writeSession(sessionId, record) {
-  try {
-    mkdirSync(sessionsDir, { recursive: true });
-    const path = join(sessionsDir, `${sessionHash(sessionId)}.jsonl`);
-    appendFileSync(path, '\n' + JSON.stringify(record) + '\n', { encoding: 'utf8', flag: 'a' });
-  } catch {
-    // Cache failures must not interrupt the hook.
-  }
-}
+const skillMounts = new Set(['.agents', '.claude'].map(host => fileKey(join(home, host, 'skills'))));
+const hash = value => createHash('sha256').update(value).digest('hex');
+const validId = id => typeof id === 'string' && id !== '' && id.trim() === id &&
+  id.toLowerCase() !== 'default' && !id.includes('\0');
+const absolutePath = path => typeof path === 'string' && !path.includes('\0') && isAbsolute(path) &&
+  (process.platform !== 'win32' || /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(path));
+const allow = host => host === 'agy' ? { decision: 'allow' } : {};
+const deny = (host, reason) => host === 'agy' ? { decision: 'deny', reason }
+  : { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+const readFailure = '无法读取或登记当前规范，请检查守卫安装后重试原写入。';
+const sessionFailure = '无法确认写入的会话或工作区，请恢复原会话与工作区后重试写入。';
 
 function canonical(path) {
   if (!canonicalPaths.has(path)) {
@@ -128,7 +50,7 @@ function canonical(path) {
     try {
       physical = realpathSync.native(path);
     } catch (error) {
-      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
       const parent = dirname(path);
       physical = parent === path ? path : join(canonical(parent), basename(path));
     }
@@ -137,55 +59,34 @@ function canonical(path) {
   return canonicalPaths.get(path);
 }
 
-function exempt(path) {
+function exemptFileName(path) {
   const name = basename(path).toLowerCase();
-  return exemptPath.test(pathKey(path)) || codeExtensions.has(extname(name)) || configNames.has(name);
+  return codeExtensions.has(extname(name)) || configNames.has(name);
 }
+
+const exempt = path => exemptPath.test(pathKey(path)) || exemptFileName(path);
 
 function findSkillRoot(path) {
   if (basename(path).toLowerCase() === 'skill.md') return dirname(path);
   if (!docExtensions.has(extname(path).toLowerCase())) return undefined;
   for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir)) {
-    if (pathKey(dir) === pathKey(home)) break;
+    if (fileKey(dir) === fileKey(home)) break;
     if (statSync(join(dir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile() ||
-      (skillMountKeys.has(fileKey(dirname(dir))) && statSync(dir, { throwIfNoEntry: false })?.isDirectory())) return dir;
+      (skillMounts.has(fileKey(dirname(dir))) && statSync(dir, { throwIfNoEntry: false })?.isDirectory())) return dir;
   }
 }
 
 function controlledTarget(path) {
-  if (exempt(path)) return undefined;
+  if (exempt(path)) return;
   const physical = canonical(path);
-  if (exempt(physical)) return undefined;
-  const identities = [];
+  if (exempt(physical)) return;
   for (const variant of new Set([path, physical])) {
-    const name = basename(variant).toLowerCase();
-    const skillRoot = findSkillRoot(variant);
-    const rel = skillRoot && slash(relative(skillRoot, variant));
-    if (rel && codeDirectory.test('/' + rel.toLowerCase())) continue;
-    if (skillRoot) {
-      identities.push({ rel, skillRoot });
-      continue;
+    const skill = findSkillRoot(variant);
+    if (skill && codeDirectory.test('/' + pathKey(relative(skill, variant)))) continue;
+    if (skill || promptNames.has(basename(variant).toLowerCase()) || /\/\.agents\/agents\/.+/.test(pathKey(variant))) {
+      return { physical, skill: skill && canonical(skill) };
     }
-    if (promptNames.has(name)) {
-      identities.push({ rel: basename(variant), prompt: true });
-      continue;
-    }
-    const agentsPath = /\/\.agents\/agents\/(.+)/.exec(pathKey(variant));
-    if (agentsPath) identities.push({ rel: agentsPath[0].slice(1) });
   }
-  if (identities.length) return { path, physical, identities };
-}
-
-function getGitCommonDir(repoRoot) {
-  const git = join(repoRoot, '.git');
-  const marker = statSync(git, { throwIfNoEntry: false });
-  if (marker?.isDirectory()) return realpathSync.native(git);
-  if (!marker?.isFile()) return;
-  const pointer = /^gitdir:[ \t]*(.+)/i.exec(readText(git));
-  if (!pointer) return;
-  const gitDir = resolve(repoRoot, pointer[1].trim());
-  const commonDir = resolve(gitDir, readText(join(gitDir, 'commondir')).trim());
-  if (statSync(commonDir, { throwIfNoEntry: false })?.isDirectory()) return realpathSync.native(commonDir);
 }
 
 function findRepoRoot(start) {
@@ -195,392 +96,556 @@ function findRepoRoot(start) {
   }
 }
 
-function workspaceRelative(root, path) {
-  const rel = relative(root, path);
-  if (!isAbsolute(rel) && !/^\.\.(?:\/|$)/.test(slash(rel))) return rel;
+function contains(root, path) {
+  const rel = slash(relative(root, path));
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../');
 }
 
-function* workspaceRoots(start) {
-  for (let dir = start; ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.work', 'changes'))) yield dir;
-    if (statSync(join(dir, '.git'), { throwIfNoEntry: false })?.isFile()) {
-      const commonDir = getGitCommonDir(dir);
-      if (commonDir && fileKey(basename(commonDir)) === '.git') {
-        const main = dirname(commonDir);
-        if (existsSync(join(main, '.work', 'changes'))) yield main;
+function uniquePaths(paths) {
+  return [...new Map(paths.map(path => [fileKey(path), path])).values()];
+}
+
+function existingDirectory(path) {
+  if (absolutePath(path) && statSync(path, { throwIfNoEntry: false })?.isDirectory()) return canonical(path);
+}
+
+function physicalRoot(path) {
+  return findRepoRoot(path) ?? path;
+}
+
+function eventWorkspace(payload, host) {
+  const listed = host === 'agy' && Array.isArray(payload.workspacePaths)
+    ? uniquePaths(payload.workspacePaths.map(existingDirectory).filter(path => path && !agyMount.test(slash(path)))) : [];
+  const candidate = existingDirectory(payload.cwd) ?? (host === 'agy' ? existingDirectory(payload.workspace) : undefined);
+  const explicit = candidate && !agyMount.test(slash(candidate)) ? candidate : undefined;
+  if (explicit && !listed.some(root => contains(root, explicit))) listed.push(explicit);
+  const single = listed.length === 1 ? listed[0] : undefined;
+  const cwd = explicit ?? single;
+  return { cwd, directories: listed, roots: uniquePaths(listed.map(physicalRoot)), source: single ? cwd : undefined };
+}
+
+function withCachedWorkspace(context, session) {
+  if (context.cwd || context.roots.length || !session) return context;
+  const cwd = cachedWorkspace(session);
+  return cwd ? { ...context, cwd, roots: [physicalRoot(cwd)] } : context;
+}
+
+function workspaceFor({ physical, skill }, roots) {
+  const parent = dirname(physical);
+  const workspace = findRepoRoot(parent) ??
+    roots.filter(root => contains(root, physical)).sort((a, b) => b.length - a.length)[0];
+  if (workspace) return workspace;
+  for (let dir = skill ?? parent; ; dir = dirname(dir)) {
+    if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return dir;
+    if (dirname(dir) === dir) throw new Error('工作区不可用');
+  }
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && !['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+  }
+}
+
+function writeJson(path, data, exclusive = false) {
+  const temporary = join(dirname(path), '.' + randomUUID() + '.tmp');
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    writeFileSync(temporary, JSON.stringify(data), { flag: 'wx', mode: 0o600, flush: true });
+    if (exclusive) linkSync(temporary, path);
+    else renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+function abandonedOwner(owner) {
+  const pid = /^([1-9]\d*)-[\da-f-]{36}$/.exec(owner)?.[1];
+  if (!pid) return false;
+  try {
+    process.kill(Number(pid), 0);
+    return false;
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+}
+
+async function withLocks(keys, operation) {
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const token = process.pid + '-' + randomUUID();
+  const acquired = [];
+  const staging = join(lockDir, token);
+  const deadline = Date.now() + 2000;
+  try {
+    for (const key of [...new Set(keys)].sort()) {
+      const path = join(lockDir, key);
+      mkdirSync(staging, { mode: 0o700 });
+      writeFileSync(join(staging, token), '', { flag: 'wx', mode: 0o600 });
+      for (;;) {
+        try {
+          // The owner and directory become visible together.
+          renameSync(staging, path);
+          acquired.push(path);
+          break;
+        } catch (error) {
+          if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+          try {
+            const [owner] = readdirSync(path);
+            const abandoned = owner && abandonedOwner(owner);
+            if (abandoned) rmSync(join(path, owner), { force: true });
+            if (!owner || abandoned) rmdirSync(path);
+          } catch (error) {
+            if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+          }
+          if (Date.now() >= deadline) throw new Error('守卫缓存锁超时');
+          await delay(20);
+        }
       }
     }
-    if (dirname(dir) === dir) return;
-  }
-}
-
-function changeSheets(target, cwd, lastWorkspace) {
-  const roots = new Map();
-  const starts = new Set([dirname(target.path), dirname(target.physical), cwd, canonical(cwd)]);
-  if (lastWorkspace) starts.add(lastWorkspace);
-  for (const start of starts) {
-    for (const root of workspaceRoots(start)) roots.set(pathKey(canonical(root)), root);
-  }
-  const sheets = [];
-  for (const root of roots.values()) {
-    const dir = join(root, '.work', 'changes');
-    if (!existsSync(dir)) continue;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isFile() && extname(entry.name).toLowerCase() === '.md') sheets.push({ root, path: join(dir, entry.name) });
+    return operation();
+  } finally {
+    for (const path of [...acquired.reverse(), staging]) {
+      rmSync(join(path, token), { force: true });
+      try { rmdirSync(path); }
+      catch (error) {
+        if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+      }
     }
   }
-  return sheets;
 }
 
-function expandPath(token) {
-  const group = /\{([^{}]+,[^{}]+)\}/.exec(token);
-  if (!group) return [token];
-  const before = token.slice(0, group.index);
-  const after = token.slice(group.index + group[0].length);
-  return group[1].split(',').flatMap((part) => expandPath(before + part + after));
+const optionalId = value => validId(value) ? value : undefined;
+
+function eventSession(payload, host) {
+  const sessionId = host === 'agy' ? [payload.conversationId, payload.trajectoryId].find(validId)
+    : optionalId(payload.session_id);
+  if (!sessionId) return;
+  return {
+    host, sessionId,
+    agentId: host === 'agy' || payload.agent_id === sessionId ? undefined : optionalId(payload.agent_id),
+    turnId: host === 'agy' ? undefined : optionalId(payload.turn_id),
+  };
 }
 
-function isArchived(link) {
-  try {
-    return feedbackArchived(archiveRoot, link);
-  } catch {
-    // An unreadable archive cannot establish that a ticket is closed.
-    return false;
-  }
+const mappingKey = (host, identity) => hash(host + '\0' + identity);
+
+async function rememberWorkspace(session, cwd) {
+  const { host, sessionId, agentId, turnId } = session;
+  const identities = new Set([sessionId, agentId, turnId].filter(Boolean));
+  await withLocks([...identities].map(id => mappingKey(host, id)), () => {
+    for (const id of identities) {
+      const key = mappingKey(host, id);
+      const path = join(mappingDir, key + '.json');
+      const codexParent = host === 'codex' && id === sessionId;
+      if (codexParent && !agentId && !cwd) continue;
+      const next = codexParent ? { cwd: cwd ?? null, sessionId } : { cwd: cwd ?? null, sessionId, agentId, turnId };
+      const old = readJson(path);
+      const exactTurn = !codexParent && id === turnId;
+      const distinctDirectories = old?.cwd && cwd && fileKey(old.cwd) !== fileKey(cwd);
+      const differentParentRoot = codexParent && distinctDirectories &&
+        fileKey(physicalRoot(old.cwd)) !== fileKey(physicalRoot(cwd));
+      const collision = old && (old.sessionId !== sessionId || old.agentId !== agentId ||
+        (exactTurn && (old.turnId !== turnId || distinctDirectories)));
+      // A child or a conflicting root cannot provide provenance through the parent alias.
+      const ambiguous = host !== 'agy' && old?.cwd === null && !old.agentId && !old.turnId;
+      if (ambiguous) continue;
+      if ((codexParent && agentId) || differentParentRoot || collision) writeJson(path, { cwd: null, sessionId });
+      else if (JSON.stringify(old) !== JSON.stringify(next)) writeJson(path, next);
+    }
+  });
 }
 
-function readTargetMap(file) {
-  const config = lstatSync(file, { throwIfNoEntry: false });
-  if (!config) return {};
-  if (config.isFile()) return JSON.parse(readText(file));
-}
-
-let resolveTarget;
-function canonicalTarget(name) {
-  if (!resolveTarget) {
-    try {
-      const installed = join(home, '.agents', 'agent-easy');
-      const source = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-      const aliasRoot = /^version-[a-f0-9-]+$/.test(basename(source)) &&
-        fileKey(dirname(source)) === fileKey(canonical(installed)) ? source : installed;
-      resolveTarget = targetResolver(
-        readTargetMap(join(archiveRoot, 'targets.json')),
-        readTargetMap(join(aliasRoot, 'private-target-aliases.json')),
-      );
-    } catch {
-      // An unreadable map cannot establish a canonical name for a link.
-      resolveTarget = () => undefined;
+function legacyAgyWorkspace(sessionId) {
+  // Older installations cached only the working directory, keyed by the exact session.
+  const key = join(cache, 'sessions', hash(sessionId).slice(0, 32));
+  const legacy = readJson(join(cacheRoot, 'agent-easy-turns.json'));
+  const entries = [Object.hasOwn(legacy ?? {}, sessionId) ? legacy[sessionId] : undefined, readJson(key + '.json')];
+  if (existsSync(key + '.jsonl')) {
+    for (const line of readFileSync(key + '.jsonl', 'utf8').split('\n')) {
+      try { entries.push(JSON.parse(line)); } catch { /* Ignore malformed legacy rows. */ }
     }
   }
-  return resolveTarget(name);
+  let best;
+  const order = row => [row.turnStartMs, row.updatedAt].map(value => Number.isFinite(value) ? value : -Infinity);
+  for (const row of entries) {
+    if (!absolutePath(row?.lastWorkspace)) continue;
+    const [time, updated] = order(row);
+    const [previous, previousUpdate] = best ? order(best) : [-Infinity, -Infinity];
+    if (!best || time > previous || (time === previous && (updated > previousUpdate ||
+      (updated === previousUpdate && row.lastWorkspace > best.lastWorkspace)))) best = row;
+  }
+  return existingDirectory(best?.lastWorkspace);
 }
 
-function parseSheet(raw) {
-  if (new Set([...raw.matchAll(heading)].map((item) => item[1])).size !== 5) return;
-  const { links, invalid } = parseSheetLinks(raw, canonicalTarget);
-  if (invalid) return { invalid };
-  if (links.length && links.every(isArchived)) return;
+function cachedWorkspace(session) {
+  const { host, sessionId, agentId, turnId } = session;
+  for (const id of new Set([turnId, agentId, sessionId].filter(Boolean))) {
+    const record = readJson(join(mappingDir, mappingKey(host, id) + '.json'));
+    if (record?.sessionId === sessionId && record.agentId === agentId && (!turnId || turnId === record.turnId)) {
+      return existingDirectory(record.cwd);
+    }
+  }
+  if (host === 'agy') return legacyAgyWorkspace(sessionId);
+}
 
-  const body = raw.replace(sheetMetadata, '');
+function currentRules() {
+  const version = createHash('sha256');
+  const length = Buffer.alloc(8);
+  const parts = [];
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  for (const name of files) {
+    const path = join(skillDirectory, name);
+    if (!lstatSync(path).isFile()) throw new Error('规范文件不可用');
+    const body = readFileSync(path);
+    if (!decoder.decode(body).trim()) throw new Error('规范文件为空');
+    for (const bytes of [Buffer.from(name), body]) {
+      length.writeBigUInt64BE(BigInt(bytes.length));
+      version.update(length).update(bytes);
+    }
+    if (parts.length) parts.push(Buffer.from('\n'));
+    parts.push(Buffer.from('【' + name + '】\n'), body);
+  }
+  return { version: version.digest('hex'), bytes: Buffer.concat(parts) };
+}
+
+const scopeKey = ({ host, sessionId, agentId }, root, version) =>
+  hash(JSON.stringify([host, sessionId, agentId ?? null, fileKey(root), version]));
+const scopesFor = (session, roots, version) => roots.map(root => [scopeKey(session, root, version), root]);
+const received = key => lstatSync(join(receiptDir, key), { throwIfNoEntry: false })?.isDirectory() === true;
+
+function markReceived(scopes) {
+  mkdirSync(receiptDir, { recursive: true, mode: 0o700 });
+  for (const [key] of scopes) mkdirSync(join(receiptDir, key), { recursive: true, mode: 0o700 });
+}
+
+const readRulesFlag = '--read-rules';
+let outputStarted = false;
+
+function writeOutput(bytes) {
+  outputStarted = true;
+  for (let offset = 0; offset < bytes.length;) {
+    const count = writeSync(1, bytes, offset, bytes.length - offset);
+    if (count <= 0) throw new Error('标准输出短写');
+    offset += count;
+  }
+}
+
+const respond = data => writeOutput(Buffer.from(JSON.stringify(data) + '\n'));
+
+function requestRead({ host, sessionId, agentId }, scopes, version) {
+  const command = process.env.AGENT_EASY_READ_COMMAND;
+  const tokens = command?.split(' ') ?? [];
+  if (tokens.length !== 2 || tokens.some(token =>
+    !absolutePath(token) || !/^[\p{L}\p{N}_.:/\\~@-]+$/u.test(token))) return readFailure;
+  const ticket = randomBytes(16).toString('hex');
+  writeJson(join(ticketDir, ticket), {
+    host, sessionId, agentId, roots: scopes.map(([, root]) => root), version,
+    runtime: fileKey(canonical(runtime)), expiresAt: Date.now() + ticketLifetimeMs,
+  }, true);
+  return '请先运行下面的命令读取规范，再重试写入。\n' + command + ' ' + readRulesFlag + ' ' + ticket;
+}
+
+function validTicket(ticket, version) {
+  if (!ticket || !['agy', 'claude', 'codex'].includes(ticket.host) ||
+    !validId(ticket.sessionId) || (ticket.agentId !== undefined && !validId(ticket.agentId)) ||
+    !Array.isArray(ticket.roots) || !ticket.roots.length ||
+    ticket.roots.some(root => !existingDirectory(root) || fileKey(canonical(root)) !== fileKey(root)) ||
+    ticket.runtime !== fileKey(canonical(runtime)) || ticket.version !== version ||
+    !Number.isSafeInteger(ticket.expiresAt) || ticket.expiresAt <= Date.now()) return false;
+  const claude = process.env.CLAUDE_CODE_SESSION_ID;
+  const codex = process.env.CODEX_THREAD_ID;
+  if (claude && (ticket.host !== 'claude' || claude !== ticket.sessionId)) return false;
+  return !codex || (ticket.host === 'codex' && codex === (ticket.agentId ?? ticket.sessionId));
+}
+
+function isActiveRuntime() {
+  const active = readJson(join(runtime, '..', '..', 'agent-easy-install', 'active.json'));
+  return active?.installed === true && active.version === basename(runtime);
+}
+
+async function readRequestedRules(args) {
+  if (args.length !== 2 || !/^[\da-f]{32}$/.test(args[1]) || !isActiveRuntime()) throw new Error('无效票据');
+  const path = join(ticketDir, args[1]);
+  const rules = currentRules();
+  const ticket = readJson(path);
+  if (!validTicket(ticket, rules.version)) throw new Error('无效票据');
+  const scopes = scopesFor(ticket, ticket.roots, rules.version);
+  await withLocks(scopes.map(([key]) => key), () => {
+    const current = readJson(path);
+    if (!isActiveRuntime() || !validTicket(current, rules.version)) throw new Error('无效票据');
+    writeOutput(rules.bytes);
+    if (!current.consumed) {
+      if (!isActiveRuntime()) throw new Error('守卫运行体已更新');
+      markReceived(scopes);
+      writeJson(path, { ...current, consumed: true });
+    }
+  });
+}
+
+const loadSkill = /^(?:(?:please|请)\s*)?(?:(?:use|load|invoke)\s+|(?:使用|调用|加载|用)\s*|(?=\$))[$"'\x60]?agent-easy(?=$|[\s，。,.!?；;!?、的"'\x60]|\p{Script=Han})["'\x60]?\s*(?:插件|技能)?\s*/iu;
+const requestPrefix = /^(?:(?:请|帮我|给我|麻烦|现在|我们来|开始|继续|直接)\s*|(?:please|can you|could you|let's|start to|continue to)\s+)*/iu;
+const managedAction = /做|改|换|写|加|增|建|新建|新增|开发|创建|实现|更新|调整|优化|修|审|评审|重构|重写|检查|核对|编写|设计|制作|补全|移除|删除|\b(?:review|audit|edit|modify|update|implement|develop|write|create|add|fix|revise|refactor|change|remove|delete)\b/iu;
+const managedCategory = /(?:^|[^\p{L}\p{N}_-]|\p{Script=Han})(?:skills?|mcp|plugins?|prompts?|agent(?:\s+instruction|\s+config)s?)(?=$|[^\p{L}\p{N}_-]|\p{Script=Han})|技能|插件|提示词|守卫|全局指令|工具\s*(?:说明|描述|回包|schema|参数)/iu;
+const directiveExclusion = /^(?:(?:检查|审(?:查|阅)?|review|audit|check)\s*(?:(?:一下|这些|这份|the|this)\s*)?(?:日志|帮助|工具回显|示例|logs?\b|(?:tool\s+)?help\b|examples?\b)|(?:把|将)\s*.*(?:当作|作为)(?:例子|示例))/iu;
+const referenceLookup = /^(?:检查.*(?:里|中).*(?:引用|用法)|(?:check|review)\s+(?:the\s+)?(?:references?|usage)\b)/iu;
+const mcpSchema = /\bmcp\b.{0,48}(?:\bschema\b|参数结构)|(?:\bschema\b|参数结构).{0,48}\bmcp\b/iu;
+
+function managedClause(action) {
+  const unquoted = action.replace(/\x60[^\x60]*\x60|"[^"]*"|'[^']*'|“[^”]*”|「[^」]*」/gu,
+    quoted => ' '.repeat(quoted.length));
+  const [operative] = unquoted.split(/[,，：]|:(?!\/)/u, 1);
+  const head = action.slice(0, operative.length);
+  if (directiveExclusion.test(head) || referenceLookup.test(head) || /谁\s*[？?]?\s*$/u.test(operative)) return;
+  const verb = managedAction.exec(operative);
+  if (verb && (verb.index === 0 || /^[把将给]/u.test(operative))) return head;
+}
+
+function namedPaths(body) {
   const entries = new Set();
-  for (const [, code, quoted, token] of body.matchAll(/`([^`\r\n]+)`|"([^"\r\n]+)"|([^\s`"'<>|\[\]()，。；：、]+)/g)) {
-    const path = slash(code ?? quoted ?? token.replace(/^\*+|[*,.;!?]+$/g, ''));
-    for (const entry of expandPath(path)) {
-      if (entry.includes('/') || docExtensions.has(extname(entry).toLowerCase())) entries.add(entry);
+  const names = /(\p{Script=Han}*@)?(?:\x60([^\x60\r\n]+)\x60|"([^"\r\n]+)"|'([^'\r\n]+)')|([^\s\x60"'<>|\[\]()<>{}，。；：、！？]+)/gu;
+  for (const [, reference, code, quoted, single, token] of body.matchAll(names)) {
+    const path = ((reference ?? '') + (code ?? quoted ?? single ?? token))
+      .replace(/^\*+|[*,.;!?]+$/g, '').replace(/^@/, '').replace(/#L\d+(?:-L\d+)?$/i, '')
+      .replace(/(\.(?:mdc?|txt|ya?ml|json))(?=改|删|移|写|补|里的|中的).*$/iu, '$1');
+    if (path.includes('/') || docExtensions.has(extname(path).toLowerCase()) || code || quoted || single) entries.add(path);
+  }
+  // Unquoted paths can contain spaces when the path starts with a directory and ends in a document name.
+  for (const [path] of body.matchAll(/(?:[^\s\x60"'<>|\[\]()<>{}，。；：、！？]+\/)[^\x60"'<>|\[\]()<>{}，。；：、！？\r\n]*?\.(?:mdc?|txt|ya?ml|json)(?=$|[\s,.;!?]|改|删|移|写|补|里的|中的)/giu)) {
+    entries.add(path.replace(/^@/, ''));
+  }
+  return [...entries].filter(entry => !/^(?:\p{Script=Han}+@?)?[a-z][a-z\d+.-]+:\/\//iu.test(entry));
+}
+
+function* adjoiningPaths(entry, candidatesFor) {
+  const reference = /^\p{Script=Han}+@(.+)$/u.exec(entry)?.[1];
+  if (reference) {
+    yield reference;
+    return;
+  }
+  const prefix = /^\p{Script=Han}+/u.exec(entry)?.[0] ?? '';
+  for (let offset = 1; offset <= prefix.length; offset++) {
+    const suffix = entry.slice(offset);
+    if (!suffix) break;
+    if (isAbsolute(suffix) || suffix.startsWith('~/')) {
+      yield suffix;
+      continue;
+    }
+    const separator = suffix.indexOf('/');
+    if (separator < 0 || candidatesFor(suffix.slice(0, separator))
+      .some(path => statSync(path, { throwIfNoEntry: false })?.isDirectory())) yield suffix;
+  }
+}
+
+function pathCandidates(context, entry) {
+  if (entry.startsWith('~/')) return [resolve(home, entry.slice(2))];
+  if (absolutePath(entry) || context.cwd) return [resolve(context.cwd ?? home, entry)];
+  const matches = new Map();
+  const parents = new Map();
+  for (const base of context.directories) {
+    const path = resolve(base, entry);
+    if (!contains(base, path)) continue;
+    if (existsSync(path)) matches.set(fileKey(canonical(path)), path);
+    else {
+      const parent = existingDirectory(dirname(path));
+      if (parent) parents.set(fileKey(parent), path);
     }
   }
-  return { text: pathKey(body), entries };
+  return [...(matches.size ? matches : parents).values()];
 }
 
-function namesSkill(text, value) {
-  const boundary = /[^\p{L}\p{N}_-]|\p{Script=Han}/u;
-  for (let index = text.indexOf(value); index !== -1; index = text.indexOf(value, index + value.length)) {
-    const before = text[index - 1];
-    const after = text[index + value.length];
-    if ((!before || boundary.test(before)) && (!after || boundary.test(after))) return true;
-  }
-  return false;
-}
-
-function pointsTo(path, physical) {
-  try {
-    return fileKey(canonical(path)) === fileKey(physical);
-  } catch {
-    return false;
-  }
-}
-
-function* workspaceSkills(root) {
-  const pending = [root];
-  while (pending.length) {
-    const dir = pending.pop();
-    if (statSync(join(dir, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()) yield dir;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (['.git', '.work', 'clean', 'node_modules'].includes(entry.name)) continue;
-      const child = join(dir, entry.name);
-      if (entry.isDirectory()) pending.push(child);
-      if (entry.isSymbolicLink() && statSync(join(child, 'SKILL.md'), { throwIfNoEntry: false })?.isFile()) yield child;
-    }
-  }
-}
-
-function skillNames(root) {
-  const manifest = join(root, 'SKILL.md');
-  const text = statSync(manifest, { throwIfNoEntry: false })?.isFile() ? readText(manifest) : '';
-  const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
-  const name = /^name:[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#\r\n]*))/m.exec(frontmatter?.[1] ?? '');
-  return [basename(root), name?.[1] ?? name?.[2] ?? name?.[3]].map((value) => value?.trim()).filter(Boolean);
-}
-
-function canonicalSkillKey(skillRoot) {
-  const physical = canonical(skillRoot);
-  const repoRoot = findRepoRoot(physical);
-  const commonDir = repoRoot && getGitCommonDir(repoRoot);
-  return commonDir ? `${fileKey(commonDir)}:${fileKey(relative(repoRoot, physical))}` : pathKey(physical);
-}
-
-function collectSkills(workspace, targetRepo, targetSkills, sheetText) {
-  const skillsByName = new Map();
-  function add(root) {
-    const key = canonicalSkillKey(root);
-    for (const name of skillNames(root).map(pathKey)) {
-      if (!skillsByName.has(name)) skillsByName.set(name, new Set());
-      skillsByName.get(name).add(key);
-    }
-  }
-
-  for (const root of workspaceSkills(workspace)) add(root);
-  if (targetRepo && fileKey(targetRepo) !== fileKey(workspace)) {
-    for (const root of workspaceSkills(targetRepo)) add(root);
-  }
-  for (const { skillRoot } of targetSkills) add(skillRoot);
-  for (const mount of skillMounts) {
-    if (!statSync(mount, { throwIfNoEntry: false })?.isDirectory()) continue;
-    for (const entry of readdirSync(mount, { withFileTypes: true })) {
-      const root = join(mount, entry.name);
-      if (entry.isDirectory() || (entry.isSymbolicLink() && statSync(root, { throwIfNoEntry: false })?.isDirectory())) add(root);
-    }
-  }
-
-  const mentionedSkills = new Set();
-  for (const [name, keys] of skillsByName) {
-    if (keys.size === 1 && namesSkill(sheetText, name)) mentionedSkills.add(keys.values().next().value);
-  }
-  return { skillsByName, mentionedSkills };
-}
-
-function matchesTarget(sheet, root, target) {
-  const targetSkills = target.identities.filter((identity) => identity.skillRoot);
-  const workspace = canonical(root);
-  const targetRepo = findRepoRoot(dirname(target.physical));
-  const commonDir = targetRepo && getGitCommonDir(targetRepo);
-  const sheetCommonDir = commonDir && getGitCommonDir(workspace);
-  const sameRepo = sheetCommonDir && fileKey(commonDir) === fileKey(sheetCommonDir);
-  const targetRepoRel = sameRepo ? workspaceRelative(targetRepo, target.physical) : undefined;
-  let skills;
-  for (const entry of sheet.entries) {
-    const candidate = entry.startsWith('~/') ? resolve(home, entry.slice(2)) : resolve(root, entry);
-    if (pointsTo(candidate, target.physical)) return true;
-    if (targetRepoRel !== undefined && !isAbsolute(entry) && !entry.startsWith('~/')) {
-      const sheetRel = workspaceRelative(workspace, canonical(candidate));
-      if (sheetRel !== undefined && fileKey(sheetRel) === fileKey(targetRepoRel)) return true;
-    }
-    if (isAbsolute(entry) || /^(?:~|\.|\.\.)\//.test(entry)) continue;
-    const entryKey = fileKey(entry);
-    if (!targetSkills.length && target.identities.some(({ prompt, rel }) => prompt && entryKey === fileKey(rel))) return true;
-
-    const [first, ...tail] = entry.split('/');
-    const suffix = fileKey(tail.join('/'));
-    for (const { rel, skillRoot } of targetSkills) {
-      const relKey = fileKey(rel);
-      if (entryKey !== relKey && suffix !== relKey) continue;
-      try {
-        skills ??= collectSkills(workspace, targetRepo, targetSkills, sheet.text);
-      } catch {
-        // An incomplete skill inventory cannot authorize a shorthand path.
-        continue;
+function namedWorkspace(path, roots, schema) {
+  if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
+    const physical = canonical(path);
+    if (/(?:^|\/)(?:skills|plugins)\/[^/]+\/?$/i.test(slash(path)) ||
+      skillMounts.has(fileKey(path)) || /\/\.agents\/agents$/.test(pathKey(path))) {
+      if (!exempt(join(path, 'scope.md')) && !exempt(join(physical, 'scope.md'))) {
+        return workspaceFor({ physical, skill: physical }, roots);
       }
-      const key = canonicalSkillKey(skillRoot);
-      const prefixedSkills = skills.skillsByName.get(pathKey(first));
-      if (prefixedSkills) {
-        if (suffix === relKey && prefixedSkills.size === 1 && prefixedSkills.has(key)) return true;
-        continue;
-      }
-      if (entryKey !== relKey || existsSync(candidate)) continue;
-      const candidateSkill = findSkillRoot(candidate);
-      if (candidateSkill && existsSync(join(candidateSkill, 'SKILL.md'))) continue;
-      if (skills.mentionedSkills.has(key)) return true;
+      return;
     }
+    path = join(path, 'scope.md');
   }
-  return false;
+  if (schema && codeExtensions.has(extname(path).toLowerCase()) &&
+      !exemptPath.test(pathKey(path)) && existingDirectory(dirname(path))) {
+    const physical = canonical(path);
+    if (!exemptPath.test(pathKey(physical))) return workspaceFor({ physical }, roots);
+  }
+  const target = controlledTarget(path);
+  if (target) return workspaceFor(target, roots);
 }
 
-function writeTargets(payload, cwd) {
-  const agy = payload.toolCall;
-  const input = agy?.args ?? payload.tool_input;
+function earlyWorkspaces(prompt, context) {
+  if (typeof prompt !== 'string' || !context.roots.length) return [];
+  const wrapped = /^\s*<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?\s*$/.exec(prompt);
+  const prose = slash(wrapped?.[1] ?? prompt).replace(/^[ \t]*(?:\x60{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:^[ \t]*(?:\x60{3,}|~{3,})[^\r\n]*|(?![\s\S]))/gm, '')
+    .replace(/<tool_(result|output)\b[^>]*>[\s\S]*?<\/tool_\1>/gi, '').replace(/^[ \t]*>.*$/gm, '');
+  const roots = [];
+  for (const line of prose.split(/[\r\n；;。]+/)) {
+    const body = line.trim().replace(/^[-*]\s+/, '');
+    const invocation = loadSkill.exec(body);
+    const afterInvocation = invocation ? body.slice(invocation[0].length).replace(/^(?:to\s+|来\s*)/iu, '') : body;
+    const action = afterInvocation.replace(requestPrefix, '');
+    const clause = invocation && !action ? '' : managedClause(action);
+    if (clause === undefined) continue;
+    const schema = mcpSchema.test(clause);
+    const entries = namedPaths(body);
+    const named = [];
+    const candidatesFor = entry => pathCandidates(context, entry);
+    for (const entry of entries) {
+      const candidates = candidatesFor(entry);
+      if (candidates.length > 1) continue;
+      const [path] = candidates;
+      let root = path && namedWorkspace(path, context.roots, schema);
+      if (!root && (!path || !existsSync(path))) {
+        for (const suffix of adjoiningPaths(entry, candidatesFor)) {
+          const matches = candidatesFor(suffix);
+          if (matches.length > 1) break;
+          const [resolved] = matches;
+          root = resolved && namedWorkspace(resolved, context.roots, schema);
+          if (root) break;
+        }
+      }
+      if (root) named.push(root);
+    }
+    roots.push(...named);
+    const explicitPath = entries.some(entry => entry.includes('/') || docExtensions.has(extname(entry).toLowerCase()));
+    if (!named.length && context.cwd && context.roots.length === 1 &&
+      (invocation || schema || (!explicitPath && managedCategory.test(clause)))) {
+      roots.push(context.roots[0]);
+    }
+  }
+  return uniquePaths(roots);
+}
+
+function writeTargets(payload, host) {
+  const call = host === 'agy' ? payload.toolCall : undefined;
+  const input = call?.args ?? payload.tool_input;
   let paths;
-  switch (agy?.name ?? payload.tool_name) {
+  switch (call?.name ?? payload.tool_name) {
     case 'edit_file':
     case 'write_file':
     case 'replace_file_content':
     case 'multi_replace_file_content':
-      paths = [input?.Path, input?.TargetFile];
+      if (host === 'agy') paths = [input?.Path, input?.TargetFile];
       break;
     case 'Edit':
     case 'Write':
     case 'MultiEdit':
-      paths = [input?.file_path];
+      if (host === 'claude') paths = [input?.file_path];
       break;
     case 'apply_patch': {
+      if (host !== 'codex') break;
       const patch = typeof input === 'string' ? input : input?.command ?? input?.patch;
-      paths = typeof patch === 'string'
-        ? [...patch.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to):[ \t]*(.+)$/gm)].map((match) => match[1].trim())
-        : [];
+      if (typeof patch === 'string') {
+        paths = [...patch.matchAll(/^\*\*\* (?:(?:Update|Add|Delete) File|Move to):[ \t]*(.+)$/gm)]
+          .map(match => match[1].trim());
+      }
       break;
     }
-    default:
-      return [];
   }
-  return [...new Set(paths.filter((path) => typeof path === 'string' && path).map((path) => resolve(cwd, path)))];
+  return paths?.filter(path => typeof path === 'string' && path && !path.includes('\0')) ?? [];
 }
 
-function latestAgyUserInput(transcriptPath) {
-  if (typeof transcriptPath !== 'string' || !transcriptPath) return undefined;
-  let fd;
-  try {
-    fd = openSync(transcriptPath, 'r');
-    let end = fstatSync(fd).size;
-    let suffix = Buffer.alloc(0);
-    while (end > 0) {
-      const chunk = Buffer.allocUnsafe(Math.min(end, 4096));
-      end -= chunk.length;
-      readSync(fd, chunk, 0, chunk.length, end);
-      const data = Buffer.concat([chunk, suffix]);
-      const lines = data.toString('utf8').split('\n');
-      const firstComplete = end === 0 ? 0 : 1;
-      for (let i = lines.length - 1; i >= firstComplete; i--) {
-        if (!lines[i].includes('USER_EXPLICIT') || !lines[i].includes('USER_INPUT')) continue;
-        const row = JSON.parse(lines[i]);
-        if (row.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT') return row;
-      }
-      const firstNewline = data.indexOf(10);
-      suffix = firstNewline < 0 ? data : data.subarray(0, firstNewline);
-    }
-  } catch (error) {
-    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR' && !(error instanceof SyntaxError)) throw error;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
+async function handleTurn(payload, session, context) {
+  if (!session) return respond({});
+  const resolved = withCachedWorkspace(context, session);
+  if (context.roots.length || session.host !== 'agy' || Array.isArray(payload.workspacePaths)) {
+    await rememberWorkspace(session, context.source);
   }
-}
-
-function markTurn(payload, sessionId, cwd, now, isAgy) {
-  // PreInvocation also runs after tool calls. Only a new explicit user entry
-  // can advance an Antigravity turn after the first invocation.
-  const agyInput = isAgy && latestAgyUserInput(payload.transcriptPath);
-  const agyTurn = agyInput ? `${agyInput.created_at}/${agyInput.step_index}` : undefined;
-  const arrivedAt = Date.parse(agyInput?.created_at);
-  const turnStartMs = Number.isFinite(arrivedAt) ? Math.min(arrivedAt, now) : now;
-  const previous = readSession(sessionId);
-  if (previous.turnStartMs > turnStartMs) return;
-  if (isAgy && previous.turnStartMs !== undefined &&
-    (agyTurn ? previous.agyTurn === agyTurn : payload.invocationNum > 0)) return;
-  const workspace = cwd ? workspaceRoots(canonical(cwd)).next().value : undefined;
-  writeSession(sessionId, {
-    turnStartMs,
-    updatedAt: Date.now(),
-    lastWorkspace: workspace ?? cwd ?? previous.lastWorkspace ?? null,
-    agyTurn: agyTurn ?? previous.agyTurn ?? null,
+  const roots = earlyWorkspaces(session.host === 'agy' ? payload.lastUserInput : payload.prompt, resolved);
+  if (!roots.length) return respond({});
+  const rules = currentRules();
+  const scopes = scopesFor(session, roots, rules.version);
+  await withLocks(scopes.map(([key]) => key), () => {
+    const unread = scopes.filter(([key]) => !received(key));
+    if (!unread.length) return respond({});
+    const text = rules.bytes.toString('utf8');
+    respond(session.host === 'agy' ? { injectSteps: [{ systemMessage: { systemMessage: text } }] }
+      : { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } });
+    markReceived(unread);
   });
 }
 
-function workingDirectory(payload) {
-  if (typeof payload.cwd === 'string' && payload.cwd) return resolve(payload.cwd);
-  if (typeof payload.workspace === 'string' && payload.workspace) return resolve(payload.workspace);
-  return isAgyPluginCwd ? undefined : hostCwd;
-}
-
-function guard(payload, now, event, isAgy) {
-  const sessionId = [payload.conversationId, payload.conversation_id, payload.session_id,
-    payload.sessionId, payload.trajectoryId].find((id) => typeof id === 'string' && id) ?? 'default';
-  const eventCwd = workingDirectory(payload);
-  if (event === 'turn' || event === 'UserPromptSubmit' || event === 'PreInvocation') {
-    markTurn(payload, sessionId, eventCwd, now, isAgy);
-    return {};
+async function handleWrite(payload, host) {
+  const paths = writeTargets(payload, host);
+  if (!paths.length) return respond(allow(host));
+  const session = eventSession(payload, host);
+  const context = eventWorkspace(payload, host);
+  const { cwd, roots: workspaces } = withCachedWorkspace(context, session);
+  const actionable = cwd ? paths : paths.filter(path => !exemptFileName(path));
+  if (!cwd && actionable.some(path => !absolutePath(path))) return respond(deny(host, sessionFailure));
+  if (session && context.roots.length) {
+    await rememberWorkspace(session, context.source);
   }
-  if (!isPreTool(event)) return {};
-  let session = eventCwd ? undefined : readSession(sessionId);
-  const cwd = eventCwd ?? session?.lastWorkspace ?? hostCwd;
-  const targets = writeTargets(payload, cwd).map(controlledTarget).filter(Boolean);
-  if (!targets.length) return allow(isAgy);
-  session ??= readSession(sessionId);
-  const evaluated = new Map();
-  for (const target of targets) {
-    let hasCompliantSheet = false;
-    let hasInvalidLinks = false;
-    let matched = false;
-    for (const { root, path } of changeSheets(target, cwd, session.lastWorkspace)) {
-      if (!evaluated.has(path)) evaluated.set(path, parseSheet(readText(path)));
-      const sheet = evaluated.get(path);
-      if (!sheet) continue;
-      if (sheet.invalid) {
-        hasInvalidLinks = true;
-        continue;
-      }
-      hasCompliantSheet = true;
-      matched = matchesTarget(sheet, root, target);
-      if (matched) break;
-    }
-    if (matched) continue;
-    const cause = hasCompliantSheet ? '现有五栏变更单未覆盖目标路径 ' + target.identities[0].rel : '无五栏合规变更单';
-    const repair = hasInvalidLinks
-      ? '五栏变更单的关联反馈格式无效。请在 .work/changes/ 修正为规范目标/完整单号，多条用逗号分隔。'
-      : cause + '。读 agent-easy/SKILL.md，先在 .work/changes/ 立齐覆盖所有目标路径的五栏单再改。';
-    const reason = 'DENY [agent-easy]: ' + repair;
-    if (isAgy) return { decision: 'deny', reason };
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
-  }
-  return allow(isAgy);
+  const targets = actionable.map(path => controlledTarget(resolve(cwd ?? home, path))).filter(Boolean);
+  if (!targets.length) return respond(allow(host));
+  if (!session) return respond(deny(host, sessionFailure));
+  const roots = uniquePaths(targets.map(target => workspaceFor(target, workspaces)));
+  const rules = currentRules();
+  const scopes = scopesFor(session, roots, rules.version);
+  await withLocks(scopes.map(([key]) => key), () => {
+    const unread = scopes.filter(([key]) => !received(key));
+    respond(unread.length ? deny(host, requestRead(session, unread, rules.version)) : allow(host));
+  });
 }
 
 function readInput() {
-  let timeout;
-  const input = new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
-    timeout = setTimeout(() => reject(new Error('Hook input timed out')), inputTimeoutMs);
-    process.stdin.on('data', (chunk) => {
-      if (size + chunk.length > maxInputBytes) {
-        process.stdin.pause();
-        reject(new Error('Hook input exceeded size limit'));
-        return;
-      }
+    function finish(error) {
+      clearTimeout(timer);
+      process.stdin.pause();
+      process.stdin.off('data', receive);
+      if (error) reject(error);
+      else resolve(Buffer.concat(chunks, size).toString('utf8').replace(/^\uFEFF/, ''));
+    }
+    function receive(chunk) {
       size += chunk.length;
-      chunks.push(chunk);
-    });
-    process.stdin.once('error', reject);
-    process.stdin.once('end', () => resolve(Buffer.concat(chunks, size).toString('utf8')));
+      if (size > maxInputBytes) finish(new Error('守卫输入超过大小上限'));
+      else chunks.push(chunk);
+    }
+    const timer = setTimeout(() => finish(new Error('守卫输入超时')), 3000);
+    process.stdin.on('data', receive);
+    process.stdin.once('error', finish);
+    process.stdin.once('end', () => finish());
   });
-  return input.finally(() => clearTimeout(timeout));
 }
 
+const args = process.argv.slice(2);
+const argument = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+const configuredHost = args.includes('--antigravity') || agyMount.test(slash(process.argv[1] ?? ''))
+  ? 'agy' : argument('--host');
+
 async function main() {
-  let raw = '';
-  let event = cliEvent;
-  let isAgy = isAgyContext;
-  try {
-    const now = Date.now();
-    raw = (await readInput()).replace(/^\uFEFF/, '');
-    const payload = JSON.parse(raw || '{}') ?? {};
-    const hookEvent = payload.hookEventName ?? payload.hook_event_name;
-    event ??= hookEvent;
-    isAgy ||= hookEvent === 'PreInvocation' || Object.hasOwn(payload, 'toolCall') || Object.hasOwn(payload, 'trajectoryId');
-    writeSync(1, JSON.stringify(guard(payload, now, event, isAgy)) + '\n');
-  } catch {
+  if (args[0] === readRulesFlag) {
     try {
-      const agyPayload = /"(?:toolCall|trajectoryId)"/.test(raw);
-      writeSync(1, JSON.stringify(allow(isPreTool(event) && (isAgy || agyPayload))) + '\n');
-    } finally {
-      process.exit(0);
+      await readRequestedRules(args);
+    } catch {
+      writeSync(2, '读规命令无效或输出未完成，请重试原写入获取读规命令。\n');
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  let host = configuredHost;
+  let event = argument('--event');
+  try {
+    const payload = JSON.parse((await readInput()) || '{}') ?? {};
+    const hookEvent = payload.hookEventName ?? payload.hook_event_name;
+    host ??= hookEvent === 'PreInvocation' || payload.toolCall || payload.conversationId || payload.trajectoryId
+      ? 'agy' : payload.tool_name === 'apply_patch' || payload.turn_id ? 'codex' : 'claude';
+    event ??= hookEvent === 'PreToolUse' ? 'pre-tool' : ['PreInvocation', 'UserPromptSubmit'].includes(hookEvent) ? 'turn' : undefined;
+    if (event === 'turn') await handleTurn(payload, eventSession(payload, host), eventWorkspace(payload, host));
+    else if (event === 'pre-tool') await handleWrite(payload, host);
+    else respond({});
+  } catch {
+    if (outputStarted) process.exitCode = 1;
+    else {
+      try { respond(event === 'pre-tool' ? deny(host, readFailure) : {}); }
+      catch { process.exitCode = 1; }
     }
   }
 }
