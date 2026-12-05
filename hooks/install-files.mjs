@@ -68,9 +68,18 @@ export function copy(source, target, links, include = () => true, key = '.') {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   if (info.isSymbolicLink()) {
     const link = fs.readlinkSync(source);
-    if (process.platform === 'win32' && path.isAbsolute(link) && fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()) {
-      fs.symlinkSync(link, target, 'junction');
-    } else fs.symlinkSync(link, target);
+    let type;
+    if (process.platform === 'win32' && path.isAbsolute(link)) {
+      const resolved = path.resolve(path.dirname(source), link);
+      const directory = fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory();
+      type = directory ? 'junction' : 'file';
+    }
+    try { fs.symlinkSync(link, target, type); }
+    catch (error) {
+      if (process.platform !== 'win32' || type === 'junction' || error.syscall !== 'symlink' ||
+          !['EPERM', 'EACCES'].includes(error.code)) throw error;
+      throw new Error(`无法备份或恢复符号链接：${source} → ${target}（${error.code}）；请确认目标目录可写，且当前账户有权创建符号链接`, { cause: error });
+    }
   } else if (info.isDirectory()) {
     fs.mkdirSync(target, { mode: info.mode });
     for (const name of fs.readdirSync(source)) {

@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import { feedbackInventory, inventory, remove, verifiedCopy, verifiedFeedbackCopy } from '../hooks/install-files.mjs';
+import { copy, feedbackInventory, inventory, remove, verifiedCopy, verifiedFeedbackCopy } from '../hooks/install-files.mjs';
 import { install as deploy } from '../install.mjs';
 import { feedback, feedbackCounts } from '../src/core.mjs';
 import { feedbackLockDirectory, feedbackTempPrefix, readRulesFlag, sequenceDirectory, skillRoot } from '../src/layout.mjs';
@@ -244,6 +244,90 @@ test('three clients, both CLI names, repeat, native trust, retire, rollback and 
   assert.deepEqual(feedbackInventory(env.AGENT_FEEDBACK_DIR), feedback);
   assert.equal(hits.length, 4);
   assert.ok(hits.every(([url, token, body]) => url.endsWith('/RefreshMcpServers') && token === 'fixture' && body.serverName === 'agent-feedback'));
+});
+
+async function exerciseLegacySkillRetirement(t, withCodex) {
+  const box = sandbox(t);
+  const { home, hookRoot } = box;
+  assert.equal(success(await execute(box, ['--hook-root', hookRoot, '--no-sync'])).action, 'install');
+  const contents = '---\nname: agent-feedback\n---\n';
+  const skill = path.dirname(write(home, '.agents/skills/agent-feedback/SKILL.md', contents));
+  const claudeLink = path.join(home, '.claude/skills/agent-feedback');
+  const intermediate = path.join(home, 'legacy-skill-junction');
+  const chain = [[claudeLink, skill]];
+  const targets = [claudeLink, skill];
+  if (withCodex) {
+    const codexLink = path.join(home, '.codex/skills/agent-feedback');
+    chain.push([intermediate, claudeLink], [codexLink, intermediate]);
+    targets.unshift(codexLink);
+  }
+  for (const [link, destination] of chain) {
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(destination, link, process.platform === 'win32' ? 'junction' : 'dir');
+  }
+
+  assert.equal(success(await execute(box, ['--retire-legacy'])).action, 'retire-legacy');
+  for (const target of targets) assert.deepEqual(inventory(target), {});
+  if (withCodex) assert.equal(fs.readlinkSync(intermediate), claudeLink);
+  assert.equal(success(await execute(box, ['--rollback'])).action, 'rollback');
+  for (const [link, destination] of chain) {
+    assert.equal(fs.readlinkSync(link), destination);
+    assert.equal(fs.readFileSync(path.join(link, 'SKILL.md'), 'utf8'), contents);
+  }
+  assert.equal(success(await execute(box, ['--retire-legacy'])).action, 'retire-legacy');
+  for (const target of targets) assert.deepEqual(inventory(target), {});
+  if (withCodex) assert.equal(fs.readlinkSync(intermediate), claudeLink);
+  else assert.equal(fs.existsSync(path.join(home, '.codex')), false);
+  const snapshot = read(home, `${state}/latest.json`).name;
+  const manifest = read(home, `${state}/${snapshot}/manifest.json`);
+  assert.deepEqual(manifest.items.map(item => item.target).filter(target => targets.includes(target)), targets);
+}
+
+test('retire and rollback preserve the Codex skill chain through an intermediate junction', { skip: !codex, timeout: 30000 }, async t => {
+  await exerciseLegacySkillRetirement(t, true);
+});
+
+test('retire and rollback preserve the Claude skill link without a Codex directory', { timeout: 30000 }, async t => {
+  await exerciseLegacySkillRetirement(t, false);
+});
+
+test('copy repairs a file-type symlink to a directory when stat on the link fails', t => {
+  const { root } = sandbox(t);
+  const directory = path.dirname(write(root, 'directory/marker', 'skill'));
+  const source = path.join(root, 'source');
+  const target = path.join(root, 'target');
+  try { fs.symlinkSync(directory, source, 'file'); }
+  catch (error) {
+    if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)) throw error;
+    fs.symlinkSync(directory, source, 'junction');
+    const statSync = fs.statSync;
+    t.mock.method(fs, 'statSync', (file, options) => {
+      if (file === source) throw Object.assign(new Error('fixture stat EPERM'), { code: 'EPERM' });
+      return statSync(file, options);
+    });
+  }
+  assert.doesNotThrow(() => copy(source, target));
+  assert.equal(fs.readlinkSync(target), directory);
+  assert.equal(fs.readFileSync(path.join(target, 'marker'), 'utf8'), 'skill');
+});
+
+test('copy propagates directory target stat permission errors without creating the link', { skip: process.platform !== 'win32' }, t => {
+  const { root } = sandbox(t);
+  const directory = path.dirname(write(root, 'directory/marker', 'skill'));
+  const source = path.join(root, 'source');
+  const target = path.join(root, 'target');
+  fs.symlinkSync(directory, source, 'junction');
+  const statSync = fs.statSync;
+  let denied;
+  t.mock.method(fs, 'statSync', (file, options) => {
+    if (file === directory) throw denied;
+    return statSync(file, options);
+  });
+  for (const code of ['EACCES', 'EPERM']) {
+    denied = Object.assign(new Error(`fixture stat ${code}`), { code });
+    assert.throws(() => copy(source, target), error => error === denied);
+    assert.deepEqual(inventory(target), {});
+  }
 });
 
 test('installed guard commands allow and deny three client payloads', { skip: !codex, timeout: 50000 }, async t => {

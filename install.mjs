@@ -245,6 +245,21 @@ function checkMount(target, name) {
   }
 }
 
+function linkHops(target, link) {
+  const hops = [];
+  const key = file => process.platform === 'win32' ? file.toLowerCase() : file;
+  const visited = new Set([key(target)]);
+  let hop = path.resolve(path.dirname(target), link);
+  for (let depth = 1; depth <= 16; depth++) {
+    hops.push(hop);
+    const identity = key(hop);
+    if (depth === 16 || visited.has(identity) || !stat(hop)?.isSymbolicLink()) break;
+    visited.add(identity);
+    hop = path.resolve(path.dirname(hop), fs.readlinkSync(hop));
+  }
+  return hops;
+}
+
 function manageSkills(file, home, enabled, legacy = false) {
   const config = readObject(file);
   if (config.entries !== undefined && !Array.isArray(config.entries)) throw new Error('Antigravity skills.json entries 必须是数组');
@@ -469,9 +484,18 @@ export async function install(options = {}, env = process.env) {
         if (alreadyPlanned !== -1) plan.splice(alreadyPlanned, 1);
         erase(legacyPlugin);
       }
-      for (const host of [path.join(home, '.agents'), claude, codex]) {
+      const legacySkills = [claude, codex, path.join(home, '.agents')].map(host => {
         const target = path.join(host, 'skills', service);
         checkMount(target, service);
+        observe(target);
+        const [type, link] = observed.get(target)['.'] ?? [];
+        return { target, hops: type === 'link' ? linkHops(target, link) : [] };
+      });
+      // Rollback reverses this order, so retire each link before every managed path it traverses.
+      while (legacySkills.length) {
+        const index = legacySkills.findIndex(skill => !legacySkills.some(other =>
+          other !== skill && other.hops.some(hop => within(skill.target, hop))));
+        const [{ target }] = legacySkills.splice(index === -1 ? 0 : index, 1);
         erase(target);
       }
       setSkills(path.join(gemini, 'skills.json'), false, true);
